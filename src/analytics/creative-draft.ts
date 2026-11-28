@@ -145,7 +145,9 @@ export function planFromDraftAnswer(
     if (typeof metric !== 'string' || !(SUCCESS_METRICS as readonly string[]).includes(metric)) return { ok: false, error: 'unknown success metric' };
     const target = values.successTarget === undefined || values.successTarget === '' ? plan?.successTarget : Number(values.successTarget);
     if (target !== undefined && !(Number.isFinite(target) && target > 0)) return { ok: false, error: 'success target must be a positive number' };
-    plan = { platform: plan?.platform ?? 'reddit', reasons: plan?.reasons ?? {}, ...(plan?.durationDays ? { durationDays: plan.durationDays } : {}), ...(plan?.dailyBudget ? { dailyBudget: plan.dailyBudget } : {}), successMetric: metric as DraftPlan['successMetric'], ...(target ? { successTarget: target } : {}) };
+    // Keep every other plan field (platform, cells, budget, run length): the operator changed only the metric/target.
+    const { successTarget: _prevTarget, ...rest } = plan ?? { platform: 'reddit' as const, reasons: {} };
+    plan = { ...rest, platform: rest.platform ?? 'reddit', reasons: rest.reasons ?? {}, successMetric: metric as DraftPlan['successMetric'], ...(target ? { successTarget: target } : {}) };
     edited = true;
   }
   return { ok: true, ...(targeting && Object.keys(targeting).length > 0 ? { targeting } : {}), ...(plan ? { plan } : {}), edited };

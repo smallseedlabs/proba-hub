@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { creativeFromDraftAnswer, draftFromParameters } from './creative-draft.js';
+import { creativeFromDraftAnswer, draftFromParameters, planFromDraftAnswer } from './creative-draft.js';
 
 const params = {
   type: 'TEXT',
@@ -73,5 +73,22 @@ describe('plan card', () => {
       ok: true,
       plan: { platform: 'meta', successMetric: 'ctr' },
     });
+  });
+});
+
+describe('plan cells', () => {
+  const params = {
+    headline: 'h', body: 'b', landingPageUrl: 'https://x.test/r', researchArtifactId: '00000000-0000-4000-8000-000000000001', researchVersion: 1,
+    plan: { platform: 'meta', successMetric: 'clicks', dailyBudget: 10, cells: [{ platform: 'meta', dailyBudget: 5 }, { platform: 'reddit', dailyBudget: 5 }], reasons: {} },
+  };
+  it('keeps the cells from the card, and an operator metric edit keeps them too', () => {
+    const draft = draftFromParameters(params)!;
+    expect(draft.plan?.cells).toEqual([{ platform: 'meta', dailyBudget: 5 }, { platform: 'reddit', dailyBudget: 5 }]);
+    const edited = planFromDraftAnswer(draft, { successMetric: 'ctr' });
+    expect(edited).toMatchObject({ ok: true, plan: { successMetric: 'ctr', dailyBudget: 10, cells: draft.plan!.cells } });
+  });
+  it('drops malformed cells rather than trusting them', () => {
+    const draft = draftFromParameters({ ...params, plan: { ...params.plan, cells: [{ platform: 'meta', dailyBudget: 5 }, { platform: 'meta', dailyBudget: 5 }] } })!;
+    expect(draft.plan?.cells).toBeUndefined();
   });
 });
