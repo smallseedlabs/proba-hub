@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { planRebalance, type RebalanceCell } from './rebalance.js';
+import { DEFAULT_REBALANCE, planRebalance, type RebalanceCell } from './rebalance.js';
 
 const cell = (id: string, platform: string, daily: number, m: { impressions: number; clicks: number; spend: number }, state: RebalanceCell['state'] = 'live'): RebalanceCell => ({
   probaCampaignId: id, platform, state, dailyBudget: daily, metrics: { ...m, conversions: 0 },
@@ -45,9 +45,17 @@ describe('goal optimiser (rebalance)', () => {
     expect(planRebalance({ cells: close, metric: 'clicks', ceiling: 10 }).moves).toEqual([]);
   });
 
-  it('pauses a much weaker cell already at the minimum budget and gives its room to the stronger one', () => {
+  it('cuts a weaker cell below the old £5 floor (no invented per-cell minimum) and moves the room to the stronger one', () => {
     const cells = [cell('m', 'meta', 5, { impressions: 2000, clicks: 40, spend: 5 }), cell('r', 'reddit', 5, { impressions: 2000, clicks: 5, spend: 5 })];
     expect(planRebalance({ cells, metric: 'clicks', ceiling: 10 }).moves).toEqual([
+      expect.objectContaining({ kind: 'set_budget', probaCampaignId: 'r', from: 5, to: 3 }),
+      expect.objectContaining({ kind: 'set_budget', probaCampaignId: 'm', from: 5, to: 7 }),
+    ]);
+  });
+
+  it('pauses a much weaker cell only when a configured minCellDaily is already reached', () => {
+    const cells = [cell('m', 'meta', 5, { impressions: 2000, clicks: 40, spend: 5 }), cell('r', 'reddit', 5, { impressions: 2000, clicks: 5, spend: 5 })];
+    expect(planRebalance({ cells, metric: 'clicks', ceiling: 10, config: { ...DEFAULT_REBALANCE, minCellDaily: 5 } }).moves).toEqual([
       expect.objectContaining({ kind: 'pause', probaCampaignId: 'r' }),
       expect.objectContaining({ kind: 'set_budget', probaCampaignId: 'm', from: 5, to: 10 }),
     ]);
