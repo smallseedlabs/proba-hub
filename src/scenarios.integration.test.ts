@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app.js';
 import { pool } from './db/client.js';
 import { randomUUID } from 'crypto';
-import { waitForEvents } from './test-helpers.js';
+import { waitForEvents, withApprovalToken } from './test-helpers.js';
 
 // Base app for login; each scenario gets its own app with the scenario injected.
 const baseApp = await buildApp({ startBackgroundJobs: true });
@@ -77,7 +77,7 @@ describe('Mock Brain Scenarios Integration Tests', () => {
       headers: {
         authorization: `Bearer ${token}`,
       },
-      payload: command,
+      payload: await withApprovalToken(app, token, command),
     });
     return response;
   }
