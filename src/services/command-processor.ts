@@ -177,6 +177,61 @@ function decorateCreativeDraftAsk(envelope: DraftAskEnvelope, draft: CreativeDra
   envelope.fallbackText = `${title}: ${draft.headline}`;
 }
 
+/** Ads applies this run length (lifetime = daily x days, end date = now + days) when the create carries no lifetime budget. */
+const ADS_DEFAULT_RUN_DAYS = 7;
+const CREATE_CAMPAIGN_VERB = 'ads.create_campaign';
+function defaultEndDate(now: Date, days = ADS_DEFAULT_RUN_DAYS): string {
+  return new Date(now.getTime() + days * 86_400_000).toISOString();
+}
+
+const PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', reddit: 'Reddit', google: 'Google', microsoft: 'Microsoft' };
+
+/**
+ * The card that creates the campaign: say what it spends, where people land and that it is created
+ * PAUSED, with the args the web needs (toolName, dailyBudget, currency, landingPageUrl, platform).
+ */
+function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unknown>, now: Date): void {
+  const daily = typeof args.dailyBudget === 'number' ? args.dailyBudget : undefined;
+  const currency = typeof args.currency === 'string' ? args.currency.toUpperCase() : undefined;
+  const lifetime =
+    typeof args.lifetimeBudget === 'number' ? args.lifetimeBudget : daily !== undefined ? Math.round(daily * ADS_DEFAULT_RUN_DAYS * 100) / 100 : undefined;
+  const platform = typeof args.platform === 'string' ? args.platform : undefined;
+  const platformLabel = platform ? PLATFORM_LABEL[platform] ?? platform : 'the platform';
+  const amount = (n: number | undefined) => (n === undefined ? '?' : `${currency ?? ''} ${n}`.trim());
+  const endDate = defaultEndDate(now);
+  const title = `Approve spend & launch on ${platformLabel}: ${amount(daily)}/day`;
+  const description =
+    `Creates the campaign on ${platformLabel} PAUSED, with a lifetime cap of ${amount(lifetime)} and an end date ` +
+    `${endDate.slice(0, 10)} (${ADS_DEFAULT_RUN_DAYS} days). Clicks go to ${String(args.landingPageUrl ?? '')}. ` +
+    'Nothing delivers or spends until you activate it.';
+  envelope.payload.title = title;
+  envelope.payload.description = description;
+  if (envelope.ui) {
+    envelope.ui = {
+      component: 'approval_card',
+      version: envelope.ui.version,
+      props: {
+        ...envelope.ui.props,
+        title,
+        description,
+        action: 'Create campaign (paused)',
+        toolName: CREATE_CAMPAIGN_VERB,
+        ...(daily !== undefined ? { dailyBudget: daily } : {}),
+        ...(lifetime !== undefined ? { lifetimeBudget: lifetime } : {}),
+        ...(currency ? { currency } : {}),
+        ...(platform ? { platform } : {}),
+        landingPageUrl: args.landingPageUrl,
+        endDate,
+        runDays: ADS_DEFAULT_RUN_DAYS,
+        createsPaused: true,
+        ...(args.targeting && typeof args.targeting === 'object' ? { targeting: args.targeting } : {}),
+        ...(typeof args.name === 'string' ? { campaignName: args.name } : {}),
+      },
+    };
+  }
+  envelope.fallbackText = title;
+}
+
 export interface CommandProcessorOptions {
   /** Context bridge HTTP client. When omitted, the brain uses the legacy in-Hub context. */
   contextClient?: ContextClient;
@@ -1357,6 +1412,14 @@ export class CommandProcessor {
         throw new Error('creative.draft_post landing URL does not match the operator-entered URL');
       }
       decorateCreativeDraftAsk(eventEnvelope as unknown as DraftAskEnvelope, creativeDraft);
+    }
+    if (output.type === 'tool_call' && output.tool === CREATE_CAMPAIGN_VERB && eventEnvelope.type === 'ask') {
+      const createArgs = (output.parameters ?? {}) as Record<string, unknown>;
+      const url = typeof createArgs.landingPageUrl === 'string' ? createArgs.landingPageUrl : '';
+      if (expectedLandingPageUrl && canonicalLandingUrl(url) !== canonicalLandingUrl(expectedLandingPageUrl)) {
+        throw new Error('ads.create_campaign landing URL does not match the operator-entered URL');
+      }
+      decorateLaunchAsk(eventEnvelope as unknown as DraftAskEnvelope, createArgs, new Date());
     }
     
     let uiPayloadId: string | undefined;
