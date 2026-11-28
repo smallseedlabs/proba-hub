@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto';
 
-export type ReviewIntent = 'report' | 'propose_pause' | 'propose_cap';
+export type ReviewIntent = 'report' | 'propose_pause' | 'propose_cap' | 'propose_raise';
 
 export interface AnalyticsRules {
   /** Propose pause when spend >= minSpend and conversions <= maxConversions. */

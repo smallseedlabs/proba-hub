@@ -21,6 +21,8 @@ export interface OneClickBinding {
   landingPageUrl: string;
   platform: 'reddit' | 'meta';
   activate: boolean;
+  /** 2 = a staged cell: held (deferred) until an approved expansion releases it. */
+  stage?: 2;
 }
 
 export type Check = { ok: true } | { ok: false; reason: string };
@@ -48,7 +50,7 @@ export function parseOneClickBinding(raw: unknown): OneClickBinding | null {
   const url = typeof r.landingPageUrl === 'string' && r.landingPageUrl.trim() ? r.landingPageUrl.trim() : null;
   const platform = r.platform === 'meta' || r.platform === 'reddit' ? r.platform : null;
   if (!daily || !lifetime || !currency || !url || !platform || typeof r.activate !== 'boolean') return null;
-  return { dailyBudget: daily, lifetimeBudget: lifetime, currency, landingPageUrl: url, platform, activate: r.activate };
+  return { dailyBudget: daily, lifetimeBudget: lifetime, currency, landingPageUrl: url, platform, activate: r.activate, ...(r.stage === 2 ? { stage: 2 as const } : {}) };
 }
 
 /** The click must carry exactly what the plan card showed: the approved plan, the operator URL, the goal currency. */
@@ -123,7 +125,9 @@ export function planRunDays(plan?: { durationDays?: number }): number {
 export interface PlanLaunchProps {
   /** Total daily across cells. */
   dailyBudget: number;
-  cells: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; lifetimeBudget: number }>;
+  cells: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; lifetimeBudget: number; stage?: 2 }>;
+  /** staged = later cells wait for the first stage's results (an approved expansion). */
+  rollout: 'all_at_once' | 'staged';
   currency: string;
   goalDailyBudget?: number;
   cappedBelowGoal: boolean;
@@ -151,7 +155,8 @@ export function planLaunchProps(input: {
   const total = money(cells.reduce((s, c) => s + c.dailyBudget, 0));
   return {
     dailyBudget: total,
-    cells: cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget, lifetimeBudget: money(c.dailyBudget * runDays) })),
+    cells: cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget, lifetimeBudget: money(c.dailyBudget * runDays), ...(c.stage === 2 ? { stage: 2 as const } : {}) })),
+    rollout: cells.some((c) => c.stage === 2) ? 'staged' : 'all_at_once',
     currency,
     ...(goalDaily !== undefined ? { goalDailyBudget: goalDaily } : {}),
     cappedBelowGoal: goalDaily !== undefined && total < money(goalDaily),
@@ -171,18 +176,19 @@ export function defaultEndDate(now: Date, days = ADS_DEFAULT_RUN_DAYS): string {
 export interface PlanCell {
   platform: 'reddit' | 'meta';
   dailyBudget: number;
+  stage?: 2;
 }
 
 /** The cells a plan launches: its explicit cells, else one cell on plan.platform at plan.dailyBudget. */
 export function planCells(plan?: DraftPlan): PlanCell[] {
   if (!plan) return [];
-  if (plan.cells && plan.cells.length > 0) return plan.cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget }));
+  if (plan.cells && plan.cells.length > 0) return plan.cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget, ...(c.stage === 2 ? { stage: 2 as const } : {}) }));
   return typeof plan.dailyBudget === 'number' && plan.dailyBudget > 0 ? [{ platform: plan.platform, dailyBudget: plan.dailyBudget }] : [];
 }
 
 /** What one click on a (possibly multi-platform) plan card stands for: every cell, each bound exactly. */
 export interface OneClickPlanBinding {
-  cells: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; lifetimeBudget: number }>;
+  cells: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; lifetimeBudget: number; stage?: 2 }>;
   currency: string;
   landingPageUrl: string;
   activate: boolean;
@@ -203,7 +209,7 @@ export function parseOneClickPlanBinding(raw: unknown): OneClickPlanBinding | nu
   for (const c of r.cells) {
     const one = parseOneClickBinding({ ...(c as object), currency: r.currency, landingPageUrl: r.landingPageUrl, activate: r.activate });
     if (!one || cells.some((x) => x.platform === one.platform)) return null;
-    cells.push({ platform: one.platform, dailyBudget: one.dailyBudget, lifetimeBudget: one.lifetimeBudget });
+    cells.push({ platform: one.platform, dailyBudget: one.dailyBudget, lifetimeBudget: one.lifetimeBudget, ...(one.stage === 2 ? { stage: 2 as const } : {}) });
   }
   const head = parseOneClickBinding({ ...(r.cells[0] as object), currency: r.currency, landingPageUrl: r.landingPageUrl, activate: r.activate })!;
   return { cells, currency: head.currency, landingPageUrl: head.landingPageUrl, activate: head.activate };
@@ -232,6 +238,7 @@ export function checkPlanBinding(
     if (!b) return { ok: false, reason: 'platform_mismatch' };
     if (money(b.dailyBudget) !== money(c.dailyBudget)) return { ok: false, reason: 'daily_budget_mismatch' };
     if (money(b.lifetimeBudget) !== money(c.dailyBudget * days)) return { ok: false, reason: 'lifetime_budget_mismatch' };
+    if ((b.stage ?? 1) !== (c.stage ?? 1)) return { ok: false, reason: 'rollout_mismatch' };
   }
   if (!input.operatorUrl || canonicalUrl(binding.landingPageUrl) !== canonicalUrl(input.operatorUrl)) return { ok: false, reason: 'landing_url_mismatch' };
   if (input.goalCurrency && binding.currency !== input.goalCurrency.toUpperCase()) return { ok: false, reason: 'currency_mismatch' };

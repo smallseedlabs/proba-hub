@@ -182,4 +182,36 @@ describe('one-click launch across platforms', () => {
     expect((await asksOf(user))[0]!.status).toBe('pending');
     expect((await pool.query('SELECT 1 FROM launch_grants WHERE thread_id = $1', [user.threadId])).rowCount).toBe(0);
   });
+
+  it('staged plan: one click launches stage 1 only; the stage-2 grant is held (deferred) and an early stage-2 create waits for the operator', async () => {
+    const staged = { ...plan, cells: [{ platform: 'meta', dailyBudget: 5 }, { platform: 'reddit', dailyBudget: 5, stage: 2 }], reasons: { platforms: 'start on Meta, add Reddit if Meta earns clicks' } };
+    (draft as { plan: unknown }).plan = staged;
+    try {
+      creates.length = 0;
+      creates.push(
+        { name: 'Promo Meta', landingPageUrl: URL_, dailyBudget: 5, currency: 'GBP', platform: 'meta' },
+        { name: 'Promo Reddit early', landingPageUrl: URL_, dailyBudget: 5, currency: 'GBP', platform: 'reddit' }
+      );
+      const user = await createTestUser(app, 'one-click-staged');
+      await goalFor(user);
+      const askId = await planCard(user);
+      const before = resumed.length;
+      const token = await mint(user, askId);
+      const stagedBinding = { ...binding, cells: [binding.cells[0], { ...binding.cells[1], stage: 2 }] };
+      // the click must carry the rollout the card showed
+      const wrong = await command(user, 'answer_ask', { askId, choice: 'approve', approvalToken: token, values: { oneClick: binding } });
+      await waitForCommandStatus(user.userId, wrong.clientMsgId, 'processed', { timeout: 10000 });
+      expect((await pool.query('SELECT 1 FROM launch_grants WHERE thread_id = $1', [user.threadId])).rowCount).toBe(0);
+      const token2 = await mint(user, askId);
+      await command(user, 'answer_ask', { askId, choice: 'approve', approvalToken: token2, values: { oneClick: stagedBinding } });
+      await waitUntil(async () => (await pool.query(`SELECT 1 FROM launch_grants WHERE thread_id = $1 AND status = 'used'`, [user.threadId])).rowCount === 1, { timeout: 15000, message: 'stage 1 used' });
+      await waitUntil(async () => (await asksOf(user)).length === 3, { timeout: 10000, message: 'early reddit card' });
+      const grants = (await pool.query(`SELECT binding->>'platform' AS p, status FROM launch_grants WHERE thread_id = $1 ORDER BY cell_index`, [user.threadId])).rows;
+      expect(grants).toEqual([{ p: 'meta', status: 'used' }, { p: 'reddit', status: 'deferred' }]);
+      expect((await asksOf(user)).map((a) => a.status)).toEqual(['answered', 'answered', 'pending']);
+      expect(resumed.length - before).toBe(1);
+    } finally {
+      (draft as { plan: unknown }).plan = plan;
+    }
+  });
 });
