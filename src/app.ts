@@ -17,6 +17,7 @@ import { createGatewayRuntime, createRuntimeBrain } from './brain/factory.js';
 import { AnalyticsService } from './analytics/service.js';
 import { HubCampaignDeliveryResolver } from './analytics/delivery.js';
 import { startAnalyticsScheduler, stopAnalyticsScheduler } from './analytics/scheduler.js';
+import { assertAnalyticsProductionGuards } from './analytics/production-guards.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { assetRoutes, internalAssetRoutes } from './routes/assets.js';
 import { brokerRoutes, connectionRoutes } from './routes/connections.js';
@@ -77,6 +78,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   assertContextBridgeProductionGuards();
   assertGatewayGuards();
+  assertAnalyticsProductionGuards();
 
   const brain =
     options.brain ??

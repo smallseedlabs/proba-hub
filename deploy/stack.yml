@@ -73,6 +73,8 @@ services:
       JWT_SECRET_FILE: /run/secrets/jwt_secret
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID}
       CORS_ORIGIN: ${CORS_ORIGIN}
+      # G1: production refuses to boot without the scheduled campaign reviewer.
+      ANALYTICS_SCHEDULE_ENABLED: "true"
       LOG_LEVEL: info
       MOCK_BRAIN_SCENARIO: ${MOCK_BRAIN_SCENARIO:-happy_path}
     networks:
