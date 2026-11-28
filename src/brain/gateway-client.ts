@@ -44,6 +44,8 @@ export interface GatewayRunRequest {
    * Operator-entered landing URL from Hub session/goal persistence.
    * Never taken from model/tool text. Omitted is valid; gather/create fail closed.
    */
+  /** Per-goal spend caps: the operator's lifetime total (and the derived daily cap). Tightened against workspace env caps on the gateway. */
+  goalSpendCaps?: { lifetimeCap: number; dailyCap?: number; currency?: string };
   userSuppliedInput?: {
     landingPageUrl: string;
     /** Operator-approved creative (copy/media) for Ads post creation. */

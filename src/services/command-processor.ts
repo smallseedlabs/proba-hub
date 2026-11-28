@@ -1,3 +1,4 @@
+import { normalizeCreateBudget } from './goal-budget.js';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { transaction } from '../db/client.js';
@@ -621,6 +622,7 @@ export class CommandProcessor {
                 operatorUrl,
                 goalCurrency: oneClickGoal?.budget?.currency ?? null,
                 goalDaily: oneClickGoal?.budget?.daily ?? null,
+                goalTotal: oneClickGoal?.budget?.total ?? null,
               });
         if (!check.ok) {
           const event = await this.createErrorEvent(
@@ -1097,7 +1099,7 @@ export class CommandProcessor {
               target: { type: 'tool', id: output.tool },
               details: {
                 decision: output.needsApproval ? 'requires_approval' : 'allowed',
-                enforced: false,
+                enforced: true,
                 decidedBy: 'brain',
                 limit: null,
                 spent: output.costImpact.current,
@@ -2196,7 +2198,7 @@ export class CommandProcessor {
             payload.title,
             payload.description,
             toJsonb(payload.constraints),
-            toJsonb(payload.budget),
+            toJsonb(normalizeCreateBudget(payload.budget) ?? payload.budget),
             toJsonb(userSuppliedInput),
           ]
         : [
@@ -2205,7 +2207,7 @@ export class CommandProcessor {
             payload.title,
             payload.description,
             toJsonb(payload.constraints),
-            toJsonb(payload.budget),
+            toJsonb(normalizeCreateBudget(payload.budget) ?? payload.budget),
             toJsonb(userSuppliedInput),
           ]
     );
@@ -2355,7 +2357,7 @@ export class CommandProcessor {
           parentSpanId: write?.spanId,
           details: {
             proposedBy: 'user',
-            enforced: false,
+            enforced: true,
             dailyBudget: goal.budget.daily ?? null,
             totalBudget: goal.budget.total ?? null,
             currency: goal.budget.currency ?? 'USD',

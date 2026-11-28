@@ -130,6 +130,7 @@ export interface PlanLaunchProps {
   rollout: 'all_at_once' | 'staged';
   currency: string;
   goalDailyBudget?: number;
+  goalTotalBudget?: number;
   cappedBelowGoal: boolean;
   runDays: number;
   lifetimeBudget: number;
@@ -141,7 +142,7 @@ export interface PlanLaunchProps {
 /** What the plan card must show so one click can stand for the launch: exact amounts, run length, end date. */
 export function planLaunchProps(input: {
   plan?: DraftPlan;
-  goalBudget?: { daily?: number; currency?: string } | null;
+  goalBudget?: { daily?: number; total?: number; currency?: string } | null;
   landingPageUrl: string;
   now: Date;
 }): PlanLaunchProps | null {
@@ -151,17 +152,26 @@ export function planLaunchProps(input: {
   const currency = typeof goalBudget?.currency === 'string' && /^[A-Za-z]{3}$/.test(goalBudget.currency) ? goalBudget.currency.toUpperCase() : null;
   if (!currency) return null;
   const runDays = planRunDays(plan);
-  const goalDaily = typeof goalBudget?.daily === 'number' && goalBudget.daily > 0 ? goalBudget.daily : undefined;
-  const total = money(cells.reduce((s, c) => s + c.dailyBudget, 0));
+  const goalTotal = typeof goalBudget?.total === 'number' && goalBudget.total > 0 ? goalBudget.total : undefined;
+  const goalDaily = typeof goalBudget?.daily === 'number' && goalBudget.daily > 0
+    ? goalBudget.daily
+    : goalTotal !== undefined
+      ? money(Math.floor((goalTotal / runDays) * 100) / 100)
+      : undefined;
+  const dailyTotal = money(cells.reduce((s, c) => s + c.dailyBudget, 0));
+  const lifetime = money(cells.reduce((s, c) => s + c.dailyBudget * runDays, 0));
+  // Never issue a launch card whose cells would spend more than the operator's lifetime total.
+  if (goalTotal !== undefined && lifetime > money(goalTotal) + 1e-9) return null;
   return {
-    dailyBudget: total,
+    dailyBudget: dailyTotal,
     cells: cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget, lifetimeBudget: money(c.dailyBudget * runDays), ...(c.stage === 2 ? { stage: 2 as const } : {}) })),
     rollout: cells.some((c) => c.stage === 2) ? 'staged' : 'all_at_once',
     currency,
     ...(goalDaily !== undefined ? { goalDailyBudget: goalDaily } : {}),
-    cappedBelowGoal: goalDaily !== undefined && total < money(goalDaily),
+    ...(goalTotal !== undefined ? { goalTotalBudget: goalTotal } : {}),
+    cappedBelowGoal: goalDaily !== undefined && dailyTotal < money(goalDaily),
     runDays,
-    lifetimeBudget: money(total * runDays),
+    lifetimeBudget: goalTotal !== undefined ? money(goalTotal) : lifetime,
     endDate: defaultEndDate(now, runDays),
     platform: cells[0]!.platform,
     landingPageUrl,
@@ -227,7 +237,7 @@ export function cellGrants(b: OneClickPlanBinding): OneClickBinding[] {
  */
 export function checkPlanBinding(
   binding: OneClickPlanBinding,
-  input: { plan?: DraftPlan; operatorUrl?: string; goalCurrency?: string | null; goalDaily?: number | null }
+  input: { plan?: DraftPlan; operatorUrl?: string; goalCurrency?: string | null; goalDaily?: number | null; goalTotal?: number | null }
 ): Check {
   const cells = planCells(input.plan);
   if (cells.length === 0) return { ok: false, reason: 'plan_has_no_daily_budget' };
@@ -244,5 +254,7 @@ export function checkPlanBinding(
   if (input.goalCurrency && binding.currency !== input.goalCurrency.toUpperCase()) return { ok: false, reason: 'currency_mismatch' };
   const total = binding.cells.reduce((s, c) => s + c.dailyBudget, 0);
   if (typeof input.goalDaily === 'number' && input.goalDaily > 0 && money(total) > money(input.goalDaily)) return { ok: false, reason: 'total_daily_over_goal' };
+  const life = binding.cells.reduce((s, c) => s + c.lifetimeBudget, 0);
+  if (typeof input.goalTotal === 'number' && input.goalTotal > 0 && money(life) > money(input.goalTotal)) return { ok: false, reason: 'total_lifetime_over_goal' };
   return { ok: true };
 }
