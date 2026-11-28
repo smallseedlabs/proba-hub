@@ -36,6 +36,7 @@ export const migrations: Migration[] = [
   { id: 17, name: 'approval_tokens', file: '017_approval_tokens.sql' },
   { id: 18, name: 'paid_actions', file: '018_paid_actions.sql' },
   { id: 19, name: 'campaign_name', file: '019_campaign_name.sql' },
+  { id: 20, name: 'launch_grants', file: '020_launch_grants.sql' },
 ];
 
 async function ensureMigrationsTable(): Promise<void> {

@@ -136,6 +136,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     contextClient,
     assertionMinter: assertionAuth.minter,
     onEmergencyStop: analytics ? (uid) => analytics!.emergencyPauseAll(uid) : undefined,
+    onOneClickActivate: analytics ? (input) => analytics!.activateWithGrant(input) : undefined,
     ...(options.contextBridgeEnabled !== undefined
       ? { contextBridgeEnabled: options.contextBridgeEnabled }
       : {}),

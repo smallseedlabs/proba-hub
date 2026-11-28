@@ -38,6 +38,17 @@ import {
   userSuppliedInputFromUnknown,
 } from '../research/user-input.js';
 import { toJsonb } from '../db/jsonb.js';
+import {
+  ADS_DEFAULT_RUN_DAYS,
+  CREATE_CAMPAIGN_VERB,
+  LAUNCH_GRANT_TTL_MS,
+  checkBindingAgainstPlan,
+  createArgsMatchGrant,
+  defaultEndDate,
+  planLaunchProps,
+  parseOneClickBinding,
+  type OneClickBinding,
+} from './one-click.js';
 import { getAudit } from '../audit/service.js';
 import { runInSpan, startSpan, type Span } from '../audit/trace.js';
 import type { AssertionMinter } from '../auth/assertions/mint.js';
@@ -168,6 +179,7 @@ function decorateCreativeDraftAsk(envelope: DraftAskEnvelope, draft: CreativeDra
           ...(draft.rationale ? { rationale: draft.rationale } : {}),
           claims: draft.claims,
           landingPageUrl: draft.landingPageUrl,
+          ...(draft.ctaType ? { ctaType: draft.ctaType } : {}),
         },
         ...(draft.targeting ? { targeting: draft.targeting } : {}),
         ...(draft.plan ? { plan: draft.plan } : {}),
@@ -175,13 +187,6 @@ function decorateCreativeDraftAsk(envelope: DraftAskEnvelope, draft: CreativeDra
     };
   }
   envelope.fallbackText = `${title}: ${draft.headline}`;
-}
-
-/** Ads applies this run length (lifetime = daily x days, end date = now + days) when the create carries no lifetime budget. */
-const ADS_DEFAULT_RUN_DAYS = 7;
-const CREATE_CAMPAIGN_VERB = 'ads.create_campaign';
-function defaultEndDate(now: Date, days = ADS_DEFAULT_RUN_DAYS): string {
-  return new Date(now.getTime() + days * 86_400_000).toISOString();
 }
 
 const PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', reddit: 'Reddit', google: 'Google', microsoft: 'Microsoft' };
@@ -198,11 +203,16 @@ function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unkn
   const platform = typeof args.platform === 'string' ? args.platform : undefined;
   const platformLabel = platform ? PLATFORM_LABEL[platform] ?? platform : 'the platform';
   const amount = (n: number | undefined) => (n === undefined ? '?' : `${currency ?? ''} ${n}`.trim());
-  const endDate = defaultEndDate(now);
+  const schedule = (args.schedule && typeof args.schedule === 'object' ? args.schedule : {}) as { endTime?: unknown };
+  const runDays =
+    daily !== undefined && lifetime !== undefined && typeof args.lifetimeBudget === 'number'
+      ? Math.max(1, Math.round(lifetime / daily))
+      : ADS_DEFAULT_RUN_DAYS;
+  const endDate = typeof schedule.endTime === 'string' && !Number.isNaN(Date.parse(schedule.endTime)) ? new Date(schedule.endTime).toISOString() : defaultEndDate(now, runDays);
   const title = `Approve spend & launch on ${platformLabel}: ${amount(daily)}/day`;
   const description =
     `Creates the campaign on ${platformLabel} PAUSED, with a lifetime cap of ${amount(lifetime)} and an end date ` +
-    `${endDate.slice(0, 10)} (${ADS_DEFAULT_RUN_DAYS} days). Clicks go to ${String(args.landingPageUrl ?? '')}. ` +
+    `${endDate.slice(0, 10)} (${runDays} days). Clicks go to ${String(args.landingPageUrl ?? '')}. ` +
     'Nothing delivers or spends until you activate it.';
   envelope.payload.title = title;
   envelope.payload.description = description;
@@ -222,7 +232,7 @@ function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unkn
         ...(platform ? { platform } : {}),
         landingPageUrl: args.landingPageUrl,
         endDate,
-        runDays: ADS_DEFAULT_RUN_DAYS,
+        runDays,
         createsPaused: true,
         ...(args.targeting && typeof args.targeting === 'object' ? { targeting: args.targeting } : {}),
         ...(typeof args.name === 'string' ? { campaignName: args.name } : {}),
@@ -230,6 +240,13 @@ function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unkn
     };
   }
   envelope.fallbackText = title;
+}
+
+export interface OneClickActivation {
+  userId: string;
+  goalId: string;
+  probaCampaignId: string;
+  grant: OneClickBinding;
 }
 
 export interface CommandProcessorOptions {
@@ -245,6 +262,15 @@ export interface CommandProcessorOptions {
   onFailure?: ContextBridgeRuntime['onFailure'];
   /** Called after `control: kill` to pause all live provider campaigns & ads for the user. */
   onEmergencyStop?: (userId: string) => Promise<unknown>;
+  /** One-click launch: activate the campaign a grant created, under the server-side cap guard. */
+  onOneClickActivate?: (input: OneClickActivation) => Promise<{ ok: boolean; reason?: string }>;
+  /** Clock for grants and launch cards (tests). */
+  now?: () => Date;
+}
+
+/** Server-verified extras for one command: set only by the route after it consumed the click's approval token. */
+export interface ProcessCommandOptions {
+  oneClick?: OneClickBinding;
 }
 
 function canonicalLandingUrl(value: string): string {
@@ -260,6 +286,8 @@ function canonicalLandingUrl(value: string): string {
 export class CommandProcessor {
   private readonly bridge: ContextBridgeRuntime | null;
   private readonly onEmergencyStop?: (userId: string) => Promise<unknown>;
+  private readonly onOneClickActivate?: CommandProcessorOptions['onOneClickActivate'];
+  private readonly now: () => Date;
   /** Last packet attached to a brain step in this process (for tests / step linkage). */
   lastAttachedPacket: ContextPacket | null = null;
   lastAttachedStep: { stepId: string; stepType: string; packetId: string; packetHash: string } | null =
@@ -270,6 +298,8 @@ export class CommandProcessor {
     options: CommandProcessorOptions = {}
   ) {
     this.onEmergencyStop = options.onEmergencyStop;
+    this.onOneClickActivate = options.onOneClickActivate;
+    this.now = options.now ?? (() => new Date());
     if (options.contextClient === undefined) {
       this.bridge = null;
     } else {
@@ -286,7 +316,8 @@ export class CommandProcessor {
 
   async processCommand(
     userId: string,
-    envelope: CommandEnvelope
+    envelope: CommandEnvelope,
+    opts: ProcessCommandOptions = {}
   ): Promise<{ command: Command; events: Event[] }> {
     const startedAt = Date.now();
     // Pre-allocate the goal id for create_goal so the bridge assertion can carry it
@@ -296,11 +327,14 @@ export class CommandProcessor {
     const pendingGoalId = envelope.type === 'create_goal' ? randomUUID() : undefined;
     if (pendingGoalId) await reservePendingGoal({ goalId: pendingGoalId, userId, workspaceId: DEFAULT_WORKSPACE_ID });
     const result = await transaction((client) =>
-      this.processInTransaction(client, userId, envelope, startedAt, pendingGoalId)
+      this.processInTransaction(client, userId, envelope, startedAt, pendingGoalId, opts)
     );
     // Only now are the events committed and visible to the relay. Kicking from
     // inside the transaction callback raced COMMIT and fell back to the poll.
     void kickOutboxRelay();
+    if (envelope.type === 'answer_ask' && envelope.threadId) {
+      await this.runOneClickFollowUps(userId, envelope.threadId);
+    }
     return result;
   }
 
@@ -365,7 +399,8 @@ export class CommandProcessor {
     userId: string,
     envelope: CommandEnvelope,
     startedAt: number,
-    pendingGoalId: string | undefined
+    pendingGoalId: string | undefined,
+    opts: ProcessCommandOptions = {}
   ): Promise<{ command: Command; events: Event[] }> {
     const audit = getAudit();
     const scope: AuditScope = { userId, threadId: envelope.threadId, commandType: envelope.type };
@@ -570,6 +605,35 @@ export class CommandProcessor {
         return { command, events };
       }
 
+      // One-click: the click must carry exactly what the plan card showed; otherwise nothing is approved.
+      let oneClickGoal: GoalRow | null = null;
+      if (opts.oneClick) {
+        oneClickGoal = await this.latestGoal(client, envelope.threadId!);
+        const operatorUrl = await this.operatorUrlOf(client, envelope.threadId!);
+        const check =
+          answerPayload.choice !== 'approve' || !creativeAnswer?.ok || !creativeAnswer.plan
+            ? ({ ok: false, reason: 'not_a_plan_approval' } as const)
+            : checkBindingAgainstPlan(opts.oneClick, {
+                plan: creativeAnswer.plan,
+                operatorUrl,
+                goalCurrency: oneClickGoal?.budget?.currency ?? null,
+              });
+        if (!check.ok) {
+          const event = await this.createErrorEvent(
+            client,
+            userId,
+            envelope.threadId,
+            'invalid_one_click',
+            `Nothing was approved: the launch card no longer matches the plan (${check.reason}). Review the plan and try again.`
+          );
+          events.push(event);
+          await this.auditAskAnswered(client, scope, answerPayload, resolvedAskType, 'denied');
+          await client.query('UPDATE commands SET status = $1, processed_at = NOW() WHERE id = $2', ['processed', command.id]);
+          await this.auditProcessed(client, scope, startedAt, events, 'denied', 'invalid_one_click');
+          return { command, events };
+        }
+      }
+
       // If the brain step behind this answer fails, the answer is undone so the
       // ask stays pending and the card can be answered again.
       await client.query('SAVEPOINT answer_ask');
@@ -582,6 +646,32 @@ export class CommandProcessor {
       const askResolvedEvent = await this.handleAskAnswer(client, userId, envelope.threadId!, answerPayload);
       events.push(askResolvedEvent);
       await this.auditAskAnswered(client, scope, answerPayload, resolvedAskType);
+      if (opts.oneClick) {
+        const now = this.now();
+        await client.query(
+          `INSERT INTO launch_grants (user_id, thread_id, goal_id, plan_ask_id, binding, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            userId,
+            envelope.threadId,
+            oneClickGoal?.id ?? null,
+            answerPayload.askId,
+            toJsonb(opts.oneClick),
+            new Date(now.getTime() + LAUNCH_GRANT_TTL_MS).toISOString(),
+          ]
+        );
+        await getAudit().emit(
+          {
+            action: 'approval.granted',
+            outcome: 'success',
+            userId,
+            threadId: envelope.threadId,
+            target: { type: 'ask', id: String(answerPayload.askId) },
+            details: { via: 'one_click', ...opts.oneClick },
+          },
+          { tx: client }
+        );
+      }
       budgetDeclined = await this.isBudgetDeclined(
         client,
         scope.threadId,
@@ -1412,14 +1502,19 @@ export class CommandProcessor {
         throw new Error('creative.draft_post landing URL does not match the operator-entered URL');
       }
       decorateCreativeDraftAsk(eventEnvelope as unknown as DraftAskEnvelope, creativeDraft);
+      const goal = threadId ? await this.latestGoal(client, threadId) : null;
+      const launch = planLaunchProps({ plan: creativeDraft.plan, goalBudget: goal?.budget ?? null, landingPageUrl: creativeDraft.landingPageUrl, now: this.now() });
+      const env = eventEnvelope as unknown as DraftAskEnvelope;
+      if (launch && env.ui) env.ui.props = { ...env.ui.props, launch };
     }
+    let createArgs: Record<string, unknown> | undefined;
     if (output.type === 'tool_call' && output.tool === CREATE_CAMPAIGN_VERB && eventEnvelope.type === 'ask') {
-      const createArgs = (output.parameters ?? {}) as Record<string, unknown>;
+      createArgs = (output.parameters ?? {}) as Record<string, unknown>;
       const url = typeof createArgs.landingPageUrl === 'string' ? createArgs.landingPageUrl : '';
       if (expectedLandingPageUrl && canonicalLandingUrl(url) !== canonicalLandingUrl(expectedLandingPageUrl)) {
         throw new Error('ads.create_campaign landing URL does not match the operator-entered URL');
       }
-      decorateLaunchAsk(eventEnvelope as unknown as DraftAskEnvelope, createArgs, new Date());
+      decorateLaunchAsk(eventEnvelope as unknown as DraftAskEnvelope, createArgs, this.now());
     }
     
     let uiPayloadId: string | undefined;
@@ -1455,6 +1550,9 @@ export class CommandProcessor {
 
     if (eventEnvelope.type === 'ask') {
       await this.createAsk(client, threadId!, eventEnvelope.payload as Record<string, unknown>, creativeDraft);
+      if (createArgs && threadId) {
+        await this.claimLaunchGrant(client, userId, threadId, String((eventEnvelope.payload as Record<string, unknown>).askId), createArgs);
+      }
     }
 
     if (eventEnvelope.type === 'message') {
@@ -1535,6 +1633,178 @@ export class CommandProcessor {
       );
     }
     return eventResult.rows[0];
+  }
+
+  /** The operator-entered URL on the thread's goal (never model text). */
+  private async operatorUrlOf(client: PoolClient, threadId: string): Promise<string | undefined> {
+    const row = (
+      await client.query<{ url: string | null }>(
+        `SELECT user_supplied_input->>'landingPageUrl' AS url FROM goals WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1`,
+        [threadId]
+      )
+    ).rows[0];
+    return row?.url ?? undefined;
+  }
+
+  /**
+   * A create ask that matches the thread's pending one-click grant claims it (single use); the
+   * approval is submitted after this transaction commits. A create that does not match is left for
+   * the operator to decide, and the grant is spent so it cannot approve anything else.
+   */
+  private async claimLaunchGrant(
+    client: PoolClient,
+    userId: string,
+    threadId: string,
+    askId: string,
+    args: Record<string, unknown>
+  ): Promise<void> {
+    const grant = (
+      await client.query<{ id: string; binding: unknown }>(
+        `SELECT id, binding FROM launch_grants
+         WHERE thread_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at > $3
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+        [threadId, userId, this.now().toISOString()]
+      )
+    ).rows[0];
+    if (!grant) return;
+    const binding = parseOneClickBinding(grant.binding);
+    const check = binding ? createArgsMatchGrant(CREATE_CAMPAIGN_VERB, args, binding) : ({ ok: false, reason: 'invalid_binding' } as const);
+    if (!check.ok) {
+      await client.query(`UPDATE launch_grants SET status = 'failed', failure_reason = $2 WHERE id = $1`, [grant.id, check.reason]);
+      logger.warn({ threadId, askId, reason: check.reason }, 'one-click grant does not match the create; left for the operator');
+      return;
+    }
+    await client.query(
+      `UPDATE launch_grants SET status = 'claimed', create_ask_id = $2, claimed_at = $3 WHERE id = $1 AND status = 'pending'`,
+      [grant.id, askId, this.now().toISOString()]
+    );
+  }
+
+  /**
+   * After a committed answer: submit the approval a claimed grant stands for, then activate the
+   * campaign that approval created. Each step is a guarded state change, so it runs at most once.
+   */
+  private async runOneClickFollowUps(userId: string, threadId: string): Promise<void> {
+    try {
+      const toAnswer = await transaction(async (client) =>
+        (
+          await client.query<{ id: string; create_ask_id: string; binding: unknown }>(
+            `UPDATE launch_grants SET auto_answered_at = $3
+             WHERE thread_id = $1 AND user_id = $2 AND status = 'claimed' AND auto_answered_at IS NULL
+             RETURNING id, create_ask_id, binding`,
+            [threadId, userId, this.now().toISOString()]
+          )
+        ).rows
+      );
+      for (const g of toAnswer) {
+        await getAudit().emit(
+          {
+            action: 'approval.granted',
+            outcome: 'success',
+            userId,
+            threadId,
+            target: { type: 'ask', id: g.create_ask_id },
+            details: { askType: 'action_approval', via: 'one_click_grant', grantId: g.id },
+          },
+          { bestEffort: true }
+        );
+        await this.processCommand(userId, {
+          kind: 'command',
+          type: 'answer_ask',
+          clientMsgId: randomUUID(),
+          threadId,
+          sentAt: this.now().toISOString(),
+          payload: { askId: g.create_ask_id, choice: 'approve' },
+        } as CommandEnvelope);
+        return; // that answer's own follow-up activates
+      }
+      const answered = (
+        await transaction(async (client) =>
+          (
+            await client.query<{ id: string; goal_id: string | null; binding: unknown; claimed_at: Date; ask_status: string | null }>(
+              `SELECT g.id, g.goal_id, g.binding, g.claimed_at, a.status AS ask_status
+               FROM launch_grants g LEFT JOIN asks a ON a.id = g.create_ask_id
+               WHERE g.thread_id = $1 AND g.user_id = $2 AND g.status = 'claimed' AND g.auto_answered_at IS NOT NULL`,
+              [threadId, userId]
+            )
+          ).rows
+        )
+      );
+      for (const g of answered) {
+        if (g.ask_status === 'pending') continue; // the create step failed and was rolled back; the card stays
+        const binding = parseOneClickBinding(g.binding);
+        const campaigns = g.goal_id
+          ? (
+              await transaction(async (client) =>
+                (
+                  await client.query<{ proba_campaign_id: string }>(
+                    `SELECT proba_campaign_id FROM analytics_campaigns
+                     WHERE user_id = $1 AND goal_id = $2 AND created_at >= $3 AND provider_campaign_id IS NOT NULL`,
+                    [userId, g.goal_id, g.claimed_at]
+                  )
+                ).rows
+              )
+            )
+          : [];
+        const claimed = await transaction(async (client) =>
+          (
+            await client.query<{ id: string }>(
+              `UPDATE launch_grants SET status = 'activating', proba_campaign_id = $2 WHERE id = $1 AND status = 'claimed' RETURNING id`,
+              [g.id, campaigns.length === 1 ? campaigns[0]!.proba_campaign_id : null]
+            )
+          ).rows[0]
+        );
+        if (!claimed) continue;
+        let outcome: { ok: boolean; reason?: string };
+        if (!binding) outcome = { ok: false, reason: 'invalid_binding' };
+        else if (campaigns.length !== 1) outcome = { ok: false, reason: campaigns.length === 0 ? 'no_campaign_created' : 'ambiguous_campaign' };
+        else if (!binding.activate) outcome = { ok: true, reason: 'created_paused' };
+        else if (!this.onOneClickActivate) outcome = { ok: false, reason: 'activation_unavailable' };
+        else {
+          outcome = await this.onOneClickActivate({
+            userId,
+            goalId: g.goal_id!,
+            probaCampaignId: campaigns[0]!.proba_campaign_id,
+            grant: binding,
+          }).catch((error: unknown) => ({ ok: false, reason: error instanceof Error ? error.message.slice(0, 120) : 'activation_failed' }));
+        }
+        await transaction(async (client) => {
+          await client.query(
+            `UPDATE launch_grants SET status = $2, failure_reason = $3, activated_at = $4 WHERE id = $1`,
+            [
+              g.id,
+              outcome.ok ? 'used' : 'failed',
+              outcome.ok ? null : outcome.reason ?? 'failed',
+              outcome.ok && binding?.activate ? this.now().toISOString() : null,
+            ]
+          );
+          if (!outcome.ok || binding?.activate) {
+            await this.postSystemNote(
+              client,
+              userId,
+              threadId,
+              outcome.ok
+                ? 'Launched: the campaign was created and activated within the amounts you approved. You can pause it any time.'
+                : `The campaign was not activated (${outcome.reason}). It stays paused; nothing is spending.`
+            );
+          }
+        });
+      }
+    } catch (error) {
+      logger.error({ error, userId, threadId }, 'one-click follow-up failed');
+    }
+  }
+
+  private async postSystemNote(client: PoolClient, userId: string, threadId: string, text: string): Promise<void> {
+    const seq = await this.getNextSeq(client, userId);
+    const event = await client.query<Event>(
+      `INSERT INTO events (user_id, seq, type, thread_id, payload, fallback_text)
+       VALUES ($1, $2, 'message', $3, $4, $5)
+       RETURNING id`,
+      [userId, seq, threadId, toJsonb({ text, source: 'system' }), text]
+    );
+    await client.query('INSERT INTO messages (thread_id, text, source) VALUES ($1, $2, $3)', [threadId, text, 'system']);
+    await this.addToOutbox(client, userId, event.rows[0].id);
   }
 
   private async getNextSeq(client: PoolClient, userId: string): Promise<number> {
