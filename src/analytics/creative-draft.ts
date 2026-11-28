@@ -35,6 +35,8 @@ export interface DraftPlan {
   successMetric: (typeof SUCCESS_METRICS)[number];
   successTarget?: number;
   durationDays?: number;
+  /** Daily budget the brain planned inside the goal spend caps (goal currency). */
+  dailyBudget?: number;
   reasons: Record<string, string>;
 }
 
@@ -47,11 +49,13 @@ function planFrom(raw: unknown): DraftPlan | undefined {
   if (isRecord(raw.reasons)) for (const [k, v] of Object.entries(raw.reasons).slice(0, 12)) if (typeof v === 'string') reasons[k.slice(0, 40)] = v.slice(0, 300);
   const target = typeof raw.successTarget === 'number' && Number.isFinite(raw.successTarget) && raw.successTarget > 0 ? raw.successTarget : undefined;
   const days = typeof raw.durationDays === 'number' && Number.isInteger(raw.durationDays) && raw.durationDays >= 1 && raw.durationDays <= 90 ? raw.durationDays : undefined;
+  const daily = typeof raw.dailyBudget === 'number' && Number.isFinite(raw.dailyBudget) && raw.dailyBudget > 0 ? raw.dailyBudget : undefined;
   return {
     platform,
     successMetric: raw.successMetric as DraftPlan['successMetric'],
     ...(target ? { successTarget: target } : {}),
     ...(days ? { durationDays: days } : {}),
+    ...(daily ? { dailyBudget: daily } : {}),
     reasons,
   };
 }
@@ -125,7 +129,7 @@ export function planFromDraftAnswer(
     if (typeof metric !== 'string' || !(SUCCESS_METRICS as readonly string[]).includes(metric)) return { ok: false, error: 'unknown success metric' };
     const target = values.successTarget === undefined || values.successTarget === '' ? plan?.successTarget : Number(values.successTarget);
     if (target !== undefined && !(Number.isFinite(target) && target > 0)) return { ok: false, error: 'success target must be a positive number' };
-    plan = { platform: plan?.platform ?? 'reddit', reasons: plan?.reasons ?? {}, ...(plan?.durationDays ? { durationDays: plan.durationDays } : {}), successMetric: metric as DraftPlan['successMetric'], ...(target ? { successTarget: target } : {}) };
+    plan = { platform: plan?.platform ?? 'reddit', reasons: plan?.reasons ?? {}, ...(plan?.durationDays ? { durationDays: plan.durationDays } : {}), ...(plan?.dailyBudget ? { dailyBudget: plan.dailyBudget } : {}), successMetric: metric as DraftPlan['successMetric'], ...(target ? { successTarget: target } : {}) };
     edited = true;
   }
   return { ok: true, ...(targeting && Object.keys(targeting).length > 0 ? { targeting } : {}), ...(plan ? { plan } : {}), edited };

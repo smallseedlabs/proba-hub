@@ -52,6 +52,15 @@ describe('plan card', () => {
     expect(planFromDraftAnswer(draft, { successMetric: 'vibes' }).ok).toBe(false);
   });
 
+  it('keeps the planned daily budget through the card and an operator metric edit', async () => {
+    const { planFromDraftAnswer } = await import('./creative-draft.js');
+    const draft = draftFromParameters({ ...params, plan: { platform: 'meta', successMetric: 'clicks', durationDays: 7, dailyBudget: 5, reasons: {} } })!;
+    expect(draft.plan).toMatchObject({ dailyBudget: 5, durationDays: 7 });
+    expect(planFromDraftAnswer(draft, undefined)).toMatchObject({ ok: true, plan: { dailyBudget: 5 } });
+    expect(planFromDraftAnswer(draft, { successMetric: 'ctr' })).toMatchObject({ ok: true, plan: { successMetric: 'ctr', dailyBudget: 5, durationDays: 7 } });
+    expect(draftFromParameters({ ...params, plan: { platform: 'meta', successMetric: 'clicks', dailyBudget: -1, reasons: {} } })!.plan?.dailyBudget).toBeUndefined();
+  });
+
   it('preserves meta platform in planFrom and planFromDraftAnswer', async () => {
     const { planFromDraftAnswer } = await import('./creative-draft.js');
     const metaDraft = draftFromParameters({
