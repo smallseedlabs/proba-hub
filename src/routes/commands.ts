@@ -8,7 +8,7 @@ import type { CommandProcessor } from '../services/command-processor.js';
 import { logger } from '../logger.js';
 import { pool, transaction } from '../db/client.js';
 import type { CommandResult } from '../types.js';
-import { parseOneClickBinding, type OneClickBinding } from '../services/one-click.js';
+import { parseOneClickPlanBinding, type OneClickPlanBinding } from '../services/one-click.js';
 import { getAudit } from '../audit/service.js';
 import { TRACE_HEADER, bindTraceId, currentTrace } from '../audit/trace.js';
 import type { PoolClient } from 'pg';
@@ -150,9 +150,9 @@ export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoute
         envelope.type === 'answer_ask' && (envelope.payload as { choice?: string }).choice === 'approve'
           ? (body as { payload?: { values?: { oneClick?: unknown } } } | null)?.payload?.values?.oneClick
           : undefined;
-      let oneClick: OneClickBinding | undefined;
+      let oneClick: OneClickPlanBinding | undefined;
       if (rawOneClick !== undefined) {
-        const parsed = parseOneClickBinding(rawOneClick);
+        const parsed = parseOneClickPlanBinding(rawOneClick);
         if (!parsed) {
           return reply.code(400).send({ status: 'rejected', clientMsgId: envelope.clientMsgId, reason: 'invalid_one_click' });
         }
