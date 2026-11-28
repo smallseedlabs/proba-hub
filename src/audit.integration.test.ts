@@ -18,7 +18,7 @@ import {
   type AuditEvent,
 } from './audit/vendor/proba-audit/index.js';
 import { AUDIT_ACTION_INFO } from '@smallseedlabs/proba-protocol/audit';
-import { createTestUser, controlCommand, createGoalCommand, openSSE, waitForEvents, waitUntil } from './test-helpers.js';
+import { createTestUser, controlCommand, createGoalCommand, openSSE, waitForEvents, waitUntil, withApprovalToken } from './test-helpers.js';
 import type { BrainPort } from './types.js';
 import { GatewayClientError } from './brain/gateway-client.js';
 
@@ -215,7 +215,7 @@ describe('one traceId per /v1/commands request (happy_path through the web flow)
       method: 'POST',
       url: '/v1/commands',
       headers: { authorization: `Bearer ${token}` },
-      payload: { kind: 'command', clientMsgId, type, ...(threadId ? { threadId } : {}), payload, sentAt: new Date().toISOString() },
+      payload: await withApprovalToken(app, token, { kind: 'command', clientMsgId, type, ...(threadId ? { threadId } : {}), payload, sentAt: new Date().toISOString() }),
     });
     expect(res.statusCode).toBe(202);
     expect(JSON.parse(res.body).status).toBe('accepted');
@@ -624,7 +624,7 @@ describe('rejected commands, denials and control', () => {
         [u.threadId]
       );
       expect(row.rows[0].payload.code).toBe('brain_error');
-      expect(row.rows[0].payload.message).toBe(`Proba could not start this step (nothing was spent): ${reason}`);
+      expect(row.rows[0].payload.message).toBe(`This step is blocked: ${reason}. Fix that, then press Retry. Nothing was spent.`);
     } finally {
       await local.close();
     }

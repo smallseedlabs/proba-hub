@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app.js';
 import { pool } from './db/client.js';
-import { createTestUser, waitForCommandStatus, waitForEvents, type TestUser } from './test-helpers.js';
+import { createTestUser, waitForCommandStatus, waitForEvents, withApprovalToken, type TestUser } from './test-helpers.js';
 import type { BrainPort } from './types.js';
 
 async function run(
@@ -18,7 +18,7 @@ async function run(
     method: 'POST',
     url: '/v1/commands',
     headers: { authorization: `Bearer ${user.token}` },
-    payload: { kind: 'command', clientMsgId, type, threadId, payload, sentAt: new Date().toISOString() },
+    payload: await withApprovalToken(app, user.token, { kind: 'command', clientMsgId, type, threadId, payload, sentAt: new Date().toISOString() }),
   });
   expect(JSON.parse(res.body).status).toBe('accepted');
   await waitForCommandStatus(user.userId, clientMsgId, 'processed', { timeout: 10000 });
@@ -175,5 +175,44 @@ describe('a declined budget is enforced whatever the brain does', () => {
     const trail = await audit(declined);
     expect(trail.find((e) => e.action === 'budget.evaluated')!.details).toMatchObject({ enforced: true, droppedToolCalls: 1 });
     expect(trail.map((e) => e.action)).not.toContain('tool.proposed');
+  });
+});
+
+describe('G1/H0-02b: a spend approval needs a fresh token from an explicit click', () => {
+  const appPromise = buildApp({ startBackgroundJobs: true, brainScenario: 'happy_path' });
+  afterAll(async () => {
+    await (await appPromise).close();
+  });
+
+  const raw = async (app: FastifyInstance, user: TestUser, type: string, payload: Record<string, unknown>) => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/commands',
+      headers: { authorization: `Bearer ${user.token}` },
+      payload: { kind: 'command', clientMsgId: randomUUID(), type, threadId: user.threadId, payload, sentAt: new Date().toISOString() },
+    });
+    return { statusCode: res.statusCode, body: JSON.parse(res.body) as { status: string; reason?: string } };
+  };
+
+  it('refuses a costed approval with no token, and refuses a replayed token', async () => {
+    const app = await appPromise;
+    const user = await createTestUser(app, 'token');
+    const ask = await reachBudgetAsk(app, user, true);
+    const askId = ask.payload.askId as string;
+
+    const noToken = await raw(app, user, 'answer_ask', { askId, choice: 'approve' });
+    expect(noToken.statusCode).toBe(403);
+    expect(noToken.body).toMatchObject({ status: 'rejected', reason: 'missing_token' });
+
+    const minted = await app.inject({
+      method: 'POST',
+      url: `/v1/asks/${askId}/approval-token`,
+      headers: { authorization: `Bearer ${user.token}` },
+    });
+    const approvalToken = (JSON.parse(minted.body) as { token: string }).token;
+    expect((await raw(app, user, 'answer_ask', { askId, choice: 'approve', approvalToken })).statusCode).toBe(202);
+    const replay = await raw(app, user, 'answer_ask', { askId, choice: 'approve', approvalToken });
+    expect(replay.statusCode).toBe(403);
+    expect(replay.body.status).toBe('rejected');
   });
 });
