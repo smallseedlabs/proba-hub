@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activationCapRefusal, checkBindingAgainstPlan, createArgsMatchGrant, parseOneClickBinding, planLaunchProps, type OneClickBinding } from './one-click.js';
+import { activationCapRefusal, checkBindingAgainstPlan, createArgsMatchGrant, parseOneClickBinding, parseOneClickPlanBinding, checkPlanBinding, cellGrants, planLaunchProps, type OneClickBinding } from './one-click.js';
 
 const grant: OneClickBinding = { dailyBudget: 5, lifetimeBudget: 35, currency: 'GBP', landingPageUrl: 'https://example.com/p', platform: 'meta', activate: true };
 const plan = { platform: 'meta' as const, successMetric: 'clicks' as const, dailyBudget: 5, reasons: {} };
@@ -47,19 +47,47 @@ describe('one-click binding invariants', () => {
 describe('plan card launch props (what one click stands for)', () => {
   const now = new Date('2026-11-28T12:00:00.000Z');
   it('binds the run length to the plan duration, else the Ads 7-day default, and says when the goal budget was capped', () => {
-    const p = planLaunchProps({ plan: { platform: 'meta', dailyBudget: 5, durationDays: 3 }, goalBudget: { daily: 10, currency: 'gbp' }, landingPageUrl: 'https://x.test/r', now });
+    const p = planLaunchProps({ plan: { platform: 'meta', successMetric: 'clicks', reasons: {}, dailyBudget: 5, durationDays: 3 }, goalBudget: { daily: 10, currency: 'gbp' }, landingPageUrl: 'https://x.test/r', now });
     expect(p).toMatchObject({ dailyBudget: 5, currency: 'GBP', goalDailyBudget: 10, cappedBelowGoal: true, runDays: 3, lifetimeBudget: 15, endDate: '2026-12-01T12:00:00.000Z' });
-    const d = planLaunchProps({ plan: { platform: 'meta', dailyBudget: 5 }, goalBudget: { daily: 5, currency: 'GBP' }, landingPageUrl: 'https://x.test/r', now });
+    const d = planLaunchProps({ plan: { platform: 'meta', successMetric: 'clicks', reasons: {}, dailyBudget: 5 }, goalBudget: { daily: 5, currency: 'GBP' }, landingPageUrl: 'https://x.test/r', now });
     expect(d).toMatchObject({ runDays: 7, lifetimeBudget: 35, cappedBelowGoal: false });
   });
   it('shows no launch props (so no one-click) without a planned daily budget or a goal currency', () => {
-    expect(planLaunchProps({ plan: { platform: 'meta' }, goalBudget: { daily: 5, currency: 'GBP' }, landingPageUrl: 'u', now })).toBeNull();
-    expect(planLaunchProps({ plan: { platform: 'meta', dailyBudget: 5 }, goalBudget: null, landingPageUrl: 'u', now })).toBeNull();
+    expect(planLaunchProps({ plan: { platform: 'meta', successMetric: 'clicks', reasons: {} }, goalBudget: { daily: 5, currency: 'GBP' }, landingPageUrl: 'u', now })).toBeNull();
+    expect(planLaunchProps({ plan: { platform: 'meta', successMetric: 'clicks', reasons: {}, dailyBudget: 5 }, goalBudget: null, landingPageUrl: 'u', now })).toBeNull();
   });
   it('a binding whose lifetime does not equal daily x the plan run length is refused', () => {
     const plan = { platform: 'meta' as const, successMetric: 'clicks' as const, dailyBudget: 5, durationDays: 3, reasons: {} };
     const b = { dailyBudget: 5, lifetimeBudget: 35, currency: 'GBP', landingPageUrl: 'https://x.test/r', platform: 'meta' as const, activate: true };
     expect(checkBindingAgainstPlan(b, { plan, operatorUrl: 'https://x.test/r', goalCurrency: 'GBP' })).toEqual({ ok: false, reason: 'lifetime_budget_mismatch' });
     expect(checkBindingAgainstPlan({ ...b, lifetimeBudget: 15 }, { plan, operatorUrl: 'https://x.test/r', goalCurrency: 'GBP' })).toEqual({ ok: true });
+  });
+});
+
+describe('multi-platform one-click binding', () => {
+  const plan2 = { platform: 'meta' as const, successMetric: 'clicks' as const, reasons: {}, dailyBudget: 10, cells: [{ platform: 'meta' as const, dailyBudget: 5 }, { platform: 'reddit' as const, dailyBudget: 5 }] };
+  const b = { cells: [{ platform: 'meta', dailyBudget: 5, lifetimeBudget: 35 }, { platform: 'reddit', dailyBudget: 5, lifetimeBudget: 35 }], currency: 'GBP', landingPageUrl: 'https://x.test/r', activate: true };
+  const ctx = { plan: plan2, operatorUrl: 'https://x.test/r', goalCurrency: 'GBP', goalDaily: 10 };
+  it('accepts exactly the plan cells and yields one bound grant per cell', () => {
+    const parsed = parseOneClickPlanBinding(b)!;
+    expect(checkPlanBinding(parsed, ctx)).toEqual({ ok: true });
+    expect(cellGrants(parsed)).toEqual([
+      { platform: 'meta', dailyBudget: 5, lifetimeBudget: 35, currency: 'GBP', landingPageUrl: 'https://x.test/r', activate: true },
+      { platform: 'reddit', dailyBudget: 5, lifetimeBudget: 35, currency: 'GBP', landingPageUrl: 'https://x.test/r', activate: true },
+    ]);
+  });
+  it('refuses a missing, extra, changed or duplicated cell, and a total above the goal daily budget', () => {
+    expect(checkPlanBinding(parseOneClickPlanBinding({ ...b, cells: [b.cells[0]] })!, ctx)).toEqual({ ok: false, reason: 'cells_mismatch' });
+    expect(checkPlanBinding(parseOneClickPlanBinding({ ...b, cells: [b.cells[0], { ...b.cells[1], dailyBudget: 6, lifetimeBudget: 42 }] })!, ctx)).toEqual({ ok: false, reason: 'daily_budget_mismatch' });
+    expect(parseOneClickPlanBinding({ ...b, cells: [b.cells[0], b.cells[0]] })).toBeNull();
+    expect(checkPlanBinding(parseOneClickPlanBinding(b)!, { ...ctx, goalDaily: 8 })).toEqual({ ok: false, reason: 'total_daily_over_goal' });
+  });
+  it('the single-cell form still works and maps to one cell', () => {
+    const one = parseOneClickPlanBinding({ dailyBudget: 5, lifetimeBudget: 35, currency: 'GBP', landingPageUrl: 'https://x.test/r', platform: 'meta', activate: true })!;
+    expect(one.cells).toEqual([{ platform: 'meta', dailyBudget: 5, lifetimeBudget: 35 }]);
+  });
+  it('plan card launch props list every cell with its lifetime and the total', () => {
+    const p = planLaunchProps({ plan: plan2, goalBudget: { daily: 10, currency: 'GBP' }, landingPageUrl: 'https://x.test/r', now: new Date('2026-11-28T12:00:00Z') })!;
+    expect(p).toMatchObject({ dailyBudget: 10, lifetimeBudget: 70, cappedBelowGoal: false, cells: [{ platform: 'meta', dailyBudget: 5, lifetimeBudget: 35 }, { platform: 'reddit', dailyBudget: 5, lifetimeBudget: 35 }] });
   });
 });

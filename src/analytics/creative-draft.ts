@@ -37,6 +37,8 @@ export interface DraftPlan {
   durationDays?: number;
   /** Daily budget the brain planned inside the goal spend caps (goal currency). */
   dailyBudget?: number;
+  /** One cell per platform the plan launches (sum of dailyBudget = plan.dailyBudget). Absent = one cell on plan.platform. */
+  cells?: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number }>;
   reasons: Record<string, string>;
 }
 
@@ -56,8 +58,22 @@ function planFrom(raw: unknown): DraftPlan | undefined {
     ...(target ? { successTarget: target } : {}),
     ...(days ? { durationDays: days } : {}),
     ...(daily ? { dailyBudget: daily } : {}),
+    ...(cellsFrom(raw.cells) ? { cells: cellsFrom(raw.cells) } : {}),
     reasons,
   };
+}
+
+function cellsFrom(raw: unknown): DraftPlan['cells'] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 4) return undefined;
+  const out: NonNullable<DraftPlan['cells']> = [];
+  for (const c of raw) {
+    if (!isRecord(c)) return undefined;
+    const platform = c.platform === 'meta' || c.platform === 'reddit' ? c.platform : null;
+    const d = typeof c.dailyBudget === 'number' && Number.isFinite(c.dailyBudget) && c.dailyBudget > 0 ? c.dailyBudget : null;
+    if (!platform || !d || out.some((x) => x.platform === platform)) return undefined;
+    out.push({ platform, dailyBudget: d });
+  }
+  return out;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -129,7 +145,9 @@ export function planFromDraftAnswer(
     if (typeof metric !== 'string' || !(SUCCESS_METRICS as readonly string[]).includes(metric)) return { ok: false, error: 'unknown success metric' };
     const target = values.successTarget === undefined || values.successTarget === '' ? plan?.successTarget : Number(values.successTarget);
     if (target !== undefined && !(Number.isFinite(target) && target > 0)) return { ok: false, error: 'success target must be a positive number' };
-    plan = { platform: plan?.platform ?? 'reddit', reasons: plan?.reasons ?? {}, ...(plan?.durationDays ? { durationDays: plan.durationDays } : {}), ...(plan?.dailyBudget ? { dailyBudget: plan.dailyBudget } : {}), successMetric: metric as DraftPlan['successMetric'], ...(target ? { successTarget: target } : {}) };
+    // Keep every other plan field (platform, cells, budget, run length): the operator changed only the metric/target.
+    const { successTarget: _prevTarget, ...rest } = plan ?? { platform: 'reddit' as const, reasons: {} };
+    plan = { ...rest, platform: rest.platform ?? 'reddit', reasons: rest.reasons ?? {}, successMetric: metric as DraftPlan['successMetric'], ...(target ? { successTarget: target } : {}) };
     edited = true;
   }
   return { ok: true, ...(targeting && Object.keys(targeting).length > 0 ? { targeting } : {}), ...(plan ? { plan } : {}), edited };

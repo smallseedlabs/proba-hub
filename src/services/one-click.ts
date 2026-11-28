@@ -121,7 +121,9 @@ export function planRunDays(plan?: { durationDays?: number }): number {
 }
 
 export interface PlanLaunchProps {
+  /** Total daily across cells. */
   dailyBudget: number;
+  cells: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; lifetimeBudget: number }>;
   currency: string;
   goalDailyBudget?: number;
   cappedBelowGoal: boolean;
@@ -134,26 +136,29 @@ export interface PlanLaunchProps {
 
 /** What the plan card must show so one click can stand for the launch: exact amounts, run length, end date. */
 export function planLaunchProps(input: {
-  plan?: { dailyBudget?: number; durationDays?: number; platform: 'reddit' | 'meta' };
+  plan?: DraftPlan;
   goalBudget?: { daily?: number; currency?: string } | null;
   landingPageUrl: string;
   now: Date;
 }): PlanLaunchProps | null {
   const { plan, goalBudget, landingPageUrl, now } = input;
-  if (!plan || typeof plan.dailyBudget !== 'number' || !(plan.dailyBudget > 0)) return null;
+  const cells = planCells(plan);
+  if (!plan || cells.length === 0) return null;
   const currency = typeof goalBudget?.currency === 'string' && /^[A-Za-z]{3}$/.test(goalBudget.currency) ? goalBudget.currency.toUpperCase() : null;
   if (!currency) return null;
   const runDays = planRunDays(plan);
   const goalDaily = typeof goalBudget?.daily === 'number' && goalBudget.daily > 0 ? goalBudget.daily : undefined;
+  const total = money(cells.reduce((s, c) => s + c.dailyBudget, 0));
   return {
-    dailyBudget: plan.dailyBudget,
+    dailyBudget: total,
+    cells: cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget, lifetimeBudget: money(c.dailyBudget * runDays) })),
     currency,
     ...(goalDaily !== undefined ? { goalDailyBudget: goalDaily } : {}),
-    cappedBelowGoal: goalDaily !== undefined && money(plan.dailyBudget) < money(goalDaily),
+    cappedBelowGoal: goalDaily !== undefined && total < money(goalDaily),
     runDays,
-    lifetimeBudget: money(plan.dailyBudget * runDays),
+    lifetimeBudget: money(total * runDays),
     endDate: defaultEndDate(now, runDays),
-    platform: plan.platform,
+    platform: cells[0]!.platform,
     landingPageUrl,
   };
 }
@@ -161,4 +166,76 @@ export function planLaunchProps(input: {
 /** End date the launch card shows: Ads' default run from now. */
 export function defaultEndDate(now: Date, days = ADS_DEFAULT_RUN_DAYS): string {
   return new Date(now.getTime() + days * 86_400_000).toISOString();
+}
+
+export interface PlanCell {
+  platform: 'reddit' | 'meta';
+  dailyBudget: number;
+}
+
+/** The cells a plan launches: its explicit cells, else one cell on plan.platform at plan.dailyBudget. */
+export function planCells(plan?: DraftPlan): PlanCell[] {
+  if (!plan) return [];
+  if (plan.cells && plan.cells.length > 0) return plan.cells.map((c) => ({ platform: c.platform, dailyBudget: c.dailyBudget }));
+  return typeof plan.dailyBudget === 'number' && plan.dailyBudget > 0 ? [{ platform: plan.platform, dailyBudget: plan.dailyBudget }] : [];
+}
+
+/** What one click on a (possibly multi-platform) plan card stands for: every cell, each bound exactly. */
+export interface OneClickPlanBinding {
+  cells: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; lifetimeBudget: number }>;
+  currency: string;
+  landingPageUrl: string;
+  activate: boolean;
+}
+
+/** Accepts the multi-cell form ({cells,...}) or the single-cell form ({platform,dailyBudget,lifetimeBudget,...}). */
+export function parseOneClickPlanBinding(raw: unknown): OneClickPlanBinding | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.cells)) {
+    const single = parseOneClickBinding(raw);
+    return single
+      ? { cells: [{ platform: single.platform, dailyBudget: single.dailyBudget, lifetimeBudget: single.lifetimeBudget }], currency: single.currency, landingPageUrl: single.landingPageUrl, activate: single.activate }
+      : null;
+  }
+  if (r.cells.length === 0 || r.cells.length > 4) return null;
+  const cells: OneClickPlanBinding['cells'] = [];
+  for (const c of r.cells) {
+    const one = parseOneClickBinding({ ...(c as object), currency: r.currency, landingPageUrl: r.landingPageUrl, activate: r.activate });
+    if (!one || cells.some((x) => x.platform === one.platform)) return null;
+    cells.push({ platform: one.platform, dailyBudget: one.dailyBudget, lifetimeBudget: one.lifetimeBudget });
+  }
+  const head = parseOneClickBinding({ ...(r.cells[0] as object), currency: r.currency, landingPageUrl: r.landingPageUrl, activate: r.activate })!;
+  return { cells, currency: head.currency, landingPageUrl: head.landingPageUrl, activate: head.activate };
+}
+
+/** Per-cell grants (one launch_grants row each) for a plan binding. */
+export function cellGrants(b: OneClickPlanBinding): OneClickBinding[] {
+  return b.cells.map((c) => ({ ...c, currency: b.currency, landingPageUrl: b.landingPageUrl, activate: b.activate }));
+}
+
+/**
+ * The click must carry exactly the plan the card showed: the same set of cells (platform + daily),
+ * each lifetime = daily x the plan run length, the operator URL and goal currency, and the total
+ * daily no higher than the goal's daily budget.
+ */
+export function checkPlanBinding(
+  binding: OneClickPlanBinding,
+  input: { plan?: DraftPlan; operatorUrl?: string; goalCurrency?: string | null; goalDaily?: number | null }
+): Check {
+  const cells = planCells(input.plan);
+  if (cells.length === 0) return { ok: false, reason: 'plan_has_no_daily_budget' };
+  if (cells.length !== binding.cells.length) return { ok: false, reason: 'cells_mismatch' };
+  const days = planRunDays(input.plan);
+  for (const c of cells) {
+    const b = binding.cells.find((x) => x.platform === c.platform);
+    if (!b) return { ok: false, reason: 'platform_mismatch' };
+    if (money(b.dailyBudget) !== money(c.dailyBudget)) return { ok: false, reason: 'daily_budget_mismatch' };
+    if (money(b.lifetimeBudget) !== money(c.dailyBudget * days)) return { ok: false, reason: 'lifetime_budget_mismatch' };
+  }
+  if (!input.operatorUrl || canonicalUrl(binding.landingPageUrl) !== canonicalUrl(input.operatorUrl)) return { ok: false, reason: 'landing_url_mismatch' };
+  if (input.goalCurrency && binding.currency !== input.goalCurrency.toUpperCase()) return { ok: false, reason: 'currency_mismatch' };
+  const total = binding.cells.reduce((s, c) => s + c.dailyBudget, 0);
+  if (typeof input.goalDaily === 'number' && input.goalDaily > 0 && money(total) > money(input.goalDaily)) return { ok: false, reason: 'total_daily_over_goal' };
+  return { ok: true };
 }

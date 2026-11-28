@@ -42,12 +42,14 @@ import {
   ADS_DEFAULT_RUN_DAYS,
   CREATE_CAMPAIGN_VERB,
   LAUNCH_GRANT_TTL_MS,
-  checkBindingAgainstPlan,
   createArgsMatchGrant,
   defaultEndDate,
   planLaunchProps,
   parseOneClickBinding,
+  checkPlanBinding,
+  cellGrants,
   type OneClickBinding,
+  type OneClickPlanBinding,
 } from './one-click.js';
 import { getAudit } from '../audit/service.js';
 import { runInSpan, startSpan, type Span } from '../audit/trace.js';
@@ -270,7 +272,7 @@ export interface CommandProcessorOptions {
 
 /** Server-verified extras for one command: set only by the route after it consumed the click's approval token. */
 export interface ProcessCommandOptions {
-  oneClick?: OneClickBinding;
+  oneClick?: OneClickPlanBinding;
 }
 
 function canonicalLandingUrl(value: string): string {
@@ -613,10 +615,11 @@ export class CommandProcessor {
         const check =
           answerPayload.choice !== 'approve' || !creativeAnswer?.ok || !creativeAnswer.plan
             ? ({ ok: false, reason: 'not_a_plan_approval' } as const)
-            : checkBindingAgainstPlan(opts.oneClick, {
+            : checkPlanBinding(opts.oneClick, {
                 plan: creativeAnswer.plan,
                 operatorUrl,
                 goalCurrency: oneClickGoal?.budget?.currency ?? null,
+                goalDaily: oneClickGoal?.budget?.daily ?? null,
               });
         if (!check.ok) {
           const event = await this.createErrorEvent(
@@ -648,18 +651,21 @@ export class CommandProcessor {
       await this.auditAskAnswered(client, scope, answerPayload, resolvedAskType);
       if (opts.oneClick) {
         const now = this.now();
-        await client.query(
-          `INSERT INTO launch_grants (user_id, thread_id, goal_id, plan_ask_id, binding, expires_at)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [
-            userId,
-            envelope.threadId,
-            oneClickGoal?.id ?? null,
-            answerPayload.askId,
-            toJsonb(opts.oneClick),
-            new Date(now.getTime() + LAUNCH_GRANT_TTL_MS).toISOString(),
-          ]
-        );
+        for (const [cellIndex, cell] of cellGrants(opts.oneClick).entries()) {
+          await client.query(
+            `INSERT INTO launch_grants (user_id, thread_id, goal_id, plan_ask_id, cell_index, binding, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              userId,
+              envelope.threadId,
+              oneClickGoal?.id ?? null,
+              answerPayload.askId,
+              cellIndex,
+              toJsonb(cell),
+              new Date(now.getTime() + LAUNCH_GRANT_TTL_MS).toISOString(),
+            ]
+          );
+        }
         await getAudit().emit(
           {
             action: 'approval.granted',
@@ -1658,20 +1664,33 @@ export class CommandProcessor {
     askId: string,
     args: Record<string, unknown>
   ): Promise<void> {
-    const grant = (
+    const pending = (
       await client.query<{ id: string; binding: unknown }>(
         `SELECT id, binding FROM launch_grants
          WHERE thread_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at > $3
-         ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+         ORDER BY created_at DESC, cell_index ASC FOR UPDATE`,
         [threadId, userId, this.now().toISOString()]
       )
-    ).rows[0];
-    if (!grant) return;
-    const binding = parseOneClickBinding(grant.binding);
-    const check = binding ? createArgsMatchGrant(CREATE_CAMPAIGN_VERB, args, binding) : ({ ok: false, reason: 'invalid_binding' } as const);
-    if (!check.ok) {
-      await client.query(`UPDATE launch_grants SET status = 'failed', failure_reason = $2 WHERE id = $1`, [grant.id, check.reason]);
-      logger.warn({ threadId, askId, reason: check.reason }, 'one-click grant does not match the create; left for the operator');
+    ).rows;
+    if (pending.length === 0) return;
+    // Each cell grant approves only the create bound to its own platform and amounts.
+    let grant: { id: string } | undefined;
+    let reason = 'no_matching_cell';
+    for (const row of pending) {
+      const binding = parseOneClickBinding(row.binding);
+      const check = binding ? createArgsMatchGrant(CREATE_CAMPAIGN_VERB, args, binding) : ({ ok: false, reason: 'invalid_binding' } as const);
+      if (check.ok) {
+        grant = row;
+        break;
+      }
+      reason = check.reason;
+    }
+    if (!grant) {
+      // Left for the operator: the create keeps its normal card; the cell grants stay bound to their own creates.
+      await getAudit().emit(
+        { action: 'approval.requested', outcome: 'partial', userId, threadId, target: { type: 'ask', id: askId }, details: { via: 'one_click_grant', matched: false, reason } },
+        { tx: client }
+      );
       return;
     }
     await client.query(
@@ -1739,8 +1758,9 @@ export class CommandProcessor {
                 (
                   await client.query<{ proba_campaign_id: string }>(
                     `SELECT proba_campaign_id FROM analytics_campaigns
-                     WHERE user_id = $1 AND goal_id = $2 AND created_at >= $3 AND provider_campaign_id IS NOT NULL`,
-                    [userId, g.goal_id, g.claimed_at]
+                     WHERE user_id = $1 AND goal_id = $2 AND created_at >= $3 AND provider_campaign_id IS NOT NULL
+                       AND platform = $4`,
+                    [userId, g.goal_id, g.claimed_at, binding?.platform ?? '']
                   )
                 ).rows
               )

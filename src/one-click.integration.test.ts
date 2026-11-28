@@ -194,8 +194,9 @@ describe('one-click launch', () => {
     await waitForCommandStatus(user.userId, res.clientMsgId, 'processed', { timeout: 10000 });
     const asks = await asksOf(user);
     expect(asks.map((a) => a.status)).toEqual(['answered', 'pending']);
-    const grant = (await pool.query('SELECT status, failure_reason FROM launch_grants WHERE thread_id = $1', [user.threadId])).rows[0];
-    expect(grant).toMatchObject({ status: 'failed', failure_reason: 'daily_budget_mismatch' });
+    const grant = (await pool.query('SELECT status, create_ask_id FROM launch_grants WHERE thread_id = $1', [user.threadId])).rows[0];
+    // The cell grant is not spent on a create it does not match; it stays bound to its own amounts and expires.
+    expect(grant).toMatchObject({ status: 'pending', create_ask_id: null });
     expect(resumed.length).toBe(before);
   });
 
