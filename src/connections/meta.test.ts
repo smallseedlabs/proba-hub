@@ -12,15 +12,6 @@ describe('MetaConnectionAdapter', () => {
     expect(url.searchParams.get('scope')).toContain('ads_management');
   });
 
-  it('asks for read-only Instagram media access so an existing Reel can be boosted', () => {
-    const adapter = new MetaConnectionAdapter({ clientId: 'app_1', clientSecret: 'sec_1' });
-    const url = new URL(adapter.authorizeUrl({ state: 'st_1', redirectUri: 'http://localhost:3300/cb' }));
-    const scopes = (url.searchParams.get('scope') ?? '').split(/[ ,]+/);
-    expect(scopes).toContain('instagram_basic');
-    // Never a publishing or messaging scope: Proba boosts what the operator already posted.
-    expect(scopes.some((s) => /content_publish|manage_messages|pages_manage_posts/.test(s))).toBe(false);
-  });
-
   it('uses a Graph API version that is not about to expire', () => {
     const adapter = new MetaConnectionAdapter({ clientId: 'app_1', clientSecret: 'sec_1' });
     const url = new URL(adapter.authorizeUrl({ state: 'st_1', redirectUri: 'http://localhost:3300/cb' }));

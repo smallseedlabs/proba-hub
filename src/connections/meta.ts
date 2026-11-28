@@ -16,20 +16,8 @@ import {
 
 export const META_OAUTH_BASE = 'https://www.facebook.com';
 export const META_GRAPH_API_BASE = 'https://graph.facebook.com/v26.0';
-/**
- * Graph API v21.0 expires on 21 Jan 2027 (developers.facebook.com/docs/graph-api/changelog/versions);
- * v26.0 matches the version ad-domain uses for the Marketing API.
- *
- * instagram_basic lets Proba list the operator's own Instagram media so an existing Reel can be
- * boosted (source_instagram_media_id); it reads only, and it posts nothing.
- */
-export const META_SCOPES = [
-  'ads_management',
-  'ads_read',
-  'pages_show_list',
-  'pages_read_engagement',
-  'instagram_basic',
-] as const;
+/** Graph API v21.0 expires on 21 Jan 2027 (developers.facebook.com/docs/graph-api/changelog/versions); v26.0 matches ad-domain. */
+export const META_SCOPES = ['ads_management', 'ads_read', 'pages_show_list', 'pages_read_engagement'] as const;
 
 export interface MetaOAuthConfig {
   clientId: string;
