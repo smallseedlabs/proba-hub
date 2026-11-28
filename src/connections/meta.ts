@@ -8,14 +8,15 @@ import {
 
 /**
  * Meta Marketing API OAuth adapter (Facebook Login for Business / Marketing API).
- *   authorize   GET    {oauthBase}/v21.0/dialog/oauth
- *   token       GET    {graphBase}/v21.0/oauth/access_token (code -> short-lived -> 60-day long-lived token)
- *   revoke      DELETE {graphBase}/v21.0/me/permissions
- *   accounts    GET    {graphBase}/v21.0/me/adaccounts
+ *   authorize   GET    {oauthBase}/v26.0/dialog/oauth
+ *   token       GET    {graphBase}/v26.0/oauth/access_token (code -> short-lived -> 60-day long-lived token)
+ *   revoke      DELETE {graphBase}/v26.0/me/permissions
+ *   accounts    GET    {graphBase}/v26.0/me/adaccounts
  */
 
 export const META_OAUTH_BASE = 'https://www.facebook.com';
-export const META_GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
+export const META_GRAPH_API_BASE = 'https://graph.facebook.com/v26.0';
+/** Graph API v21.0 expires on 21 Jan 2027 (developers.facebook.com/docs/graph-api/changelog/versions); v26.0 matches ad-domain. */
 export const META_SCOPES = ['ads_management', 'ads_read', 'pages_show_list', 'pages_read_engagement'] as const;
 
 export interface MetaOAuthConfig {
@@ -55,7 +56,7 @@ export class MetaConnectionAdapter implements ConnectionProviderAdapter {
       response_type: 'code',
       scope: this.scopes.join(','),
     });
-    return `${this.oauthBase}/v21.0/dialog/oauth?${params.toString()}`;
+    return `${this.oauthBase}/v26.0/dialog/oauth?${params.toString()}`;
   }
 
   async exchangeCode(input: { code: string; redirectUri: string }): Promise<OAuthTokenSet> {
