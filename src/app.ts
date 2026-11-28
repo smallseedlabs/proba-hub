@@ -114,6 +114,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   let analytics = options.analytics;
   // Staged rollout expansion asks the brain on the goal thread; bound once the processor exists.
+  // eslint-disable-next-line prefer-const -- assigned after the processor exists; read lazily by the closure
   let expandVia: AnalyticsServiceOptions['expand'];
   if (analytics === undefined) {
     const runtime = await createGatewayRuntime();
