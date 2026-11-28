@@ -1,3 +1,4 @@
+import { normalizeCreateBudget, spendCapsFromGoalBudget } from '../services/goal-budget.js';
 import { config, type BrainProviderKind } from '../config.js';
 import { loadAssertionPrivateKey } from '../auth/assertions/private-key.js';
 import { createAssertionMinter } from '../auth/assertions/mint.js';
@@ -90,6 +91,14 @@ export async function createRuntimeBrain(options: CreateBrainOptions = {}): Prom
         [workspaceId]
       );
       return rows.map((r) => r.provider);
+    },
+    getGoalSpendCaps: async (goalId, userId) => {
+      const { rows } = await pool.query<{ budget: { daily?: number; total?: number; currency?: string } | null }>(
+        `SELECT budget FROM goals WHERE id = $1 AND user_id = $2`,
+        [goalId, userId]
+      );
+      const normalized = normalizeCreateBudget(rows[0]?.budget ?? null);
+      return normalized ? spendCapsFromGoalBudget(normalized) : null;
     },
     onCampaignCreated: async ({ workspaceId, userId, goalId, threadId, outcome }) => {
       const probaCampaignId = typeof outcome.probaCampaignId === 'string' ? outcome.probaCampaignId : undefined;

@@ -51,6 +51,7 @@ export interface GatewayBrainOptions {
   audit?: GatewayBrainAudit;
   budget?: Record<string, unknown>;
   getConnectedPlatforms?: (workspaceId: string) => Promise<string[]>;
+  getGoalSpendCaps?: (goalId: string, userId: string) => Promise<{ lifetimeCap: number; dailyCap?: number; currency?: string } | null>;
   onCampaignCreated?: (info: {
     workspaceId: string;
     userId: string;
@@ -332,6 +333,10 @@ export class GatewayBrain extends BaseBrainPort implements BrainPort {
       rawUserSuppliedInput && connectedPlatforms.length > 0
         ? { ...rawUserSuppliedInput, connectedPlatforms }
         : rawUserSuppliedInput;
+    const goalSpendCaps =
+      ids.goalId && this.options.getGoalSpendCaps
+        ? await this.options.getGoalSpendCaps(ids.goalId, ids.userId).catch(() => null)
+        : null;
     return {
       traceId,
       workspaceId: ids.workspaceId,
@@ -344,6 +349,7 @@ export class GatewayBrain extends BaseBrainPort implements BrainPort {
       idempotencyKey: command.clientMsgId,
       ...(userSuppliedInput ? { userSuppliedInput } : {}),
       ...(this.options.budget ? { budget: this.options.budget } : {}),
+      ...(goalSpendCaps ? { goalSpendCaps } : {}),
     };
   }
 

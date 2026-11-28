@@ -256,7 +256,7 @@ describe('one traceId per /v1/commands request (happy_path through the web flow)
     expect(goalWrite.goalId).toBeTruthy();
     expect(a1.find((e) => e.action === 'goal.budget_proposed')).toMatchObject({
       category: 'policy', riskLevel: 'medium', parentSpanId: goalWrite.spanId, goalId: goalWrite.goalId,
-      details: { proposedBy: 'user', enforced: false, dailyBudget: 150, currency: 'GBP' },
+      details: { proposedBy: 'user', enforced: true, dailyBudget: 150, currency: 'GBP' },
     });
     expectNoSecrets(a1, emailMarker, token);
 
