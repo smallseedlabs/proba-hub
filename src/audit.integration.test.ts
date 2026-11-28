@@ -256,7 +256,7 @@ describe('one traceId per /v1/commands request (happy_path through the web flow)
     expect(goalWrite.goalId).toBeTruthy();
     expect(a1.find((e) => e.action === 'goal.budget_proposed')).toMatchObject({
       category: 'policy', riskLevel: 'medium', parentSpanId: goalWrite.spanId, goalId: goalWrite.goalId,
-      details: { proposedBy: 'user', enforced: false, dailyBudget: 150, currency: 'GBP' },
+      details: { proposedBy: 'user', enforced: true, dailyBudget: 150, currency: 'GBP' },
     });
     expectNoSecrets(a1, emailMarker, token);
 
@@ -292,7 +292,7 @@ describe('one traceId per /v1/commands request (happy_path through the web flow)
     const toolBudget = a3.find((e) => e.action === 'budget.evaluated')!;
     expect(toolBudget).toMatchObject({ category: 'policy', riskLevel: 'medium' });
     expect(toolBudget.parentSpanId).toBe(tool.spanId);
-    expect(toolBudget.details).toMatchObject({ decision: 'requires_approval', enforced: false, limit: null, proposed: 120 });
+    expect(toolBudget.details).toMatchObject({ decision: 'requires_approval', enforced: true, limit: null, proposed: 120 });
     expect(a3.find((e) => e.action === 'approval.granted')!.target).toEqual({ type: 'plan', id: plan.payload.askId });
 
     // 4. approve the action -> reply + decision
@@ -308,7 +308,7 @@ describe('one traceId per /v1/commands request (happy_path through the web flow)
     const approvedAt = a4.find((e) => e.action === 'approval.granted')!;
     expect(a4.find((e) => e.action === 'goal.budget_approved')).toMatchObject({
       category: 'approval', goalId: goalWrite.goalId, parentSpanId: approvedAt.spanId,
-      target: { type: 'ask', id: action.payload.askId }, details: { enforced: false, proposedCost: 120 },
+      target: { type: 'ask', id: action.payload.askId }, details: { enforced: true, proposedCost: 120 },
     });
     expect(a4.map((e) => e.action)).not.toContain('goal.budget_declined');
     expect(a4.find((e) => e.action === 'brain.decision_made')).toMatchObject({ riskLevel: 'low', details: { decision: 'keep' } });

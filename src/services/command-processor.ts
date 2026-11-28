@@ -2345,7 +2345,7 @@ export class CommandProcessor {
       );
     }
     if (change === 'created' && goal.budget) {
-      // The user proposed a budget with the goal. The Hub records it but does not enforce it yet.
+      // The user proposed a budget with the goal. The Hub records and enforces it as the goal lifetime total (daily is derived).
       await audit.emit(
         {
           action: 'goal.budget_proposed',
