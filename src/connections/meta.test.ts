@@ -6,10 +6,26 @@ describe('MetaConnectionAdapter', () => {
     const adapter = new MetaConnectionAdapter({ clientId: 'app_1', clientSecret: 'sec_1' });
     const url = new URL(adapter.authorizeUrl({ state: 'st_1', redirectUri: 'http://localhost:3300/cb' }));
     expect(url.origin).toBe('https://www.facebook.com');
-    expect(url.pathname).toBe('/v21.0/dialog/oauth');
+    expect(url.pathname).toBe('/v26.0/dialog/oauth');
     expect(url.searchParams.get('client_id')).toBe('app_1');
     expect(url.searchParams.get('state')).toBe('st_1');
     expect(url.searchParams.get('scope')).toContain('ads_management');
+  });
+
+  it('asks for read-only Instagram media access so an existing Reel can be boosted', () => {
+    const adapter = new MetaConnectionAdapter({ clientId: 'app_1', clientSecret: 'sec_1' });
+    const url = new URL(adapter.authorizeUrl({ state: 'st_1', redirectUri: 'http://localhost:3300/cb' }));
+    const scopes = (url.searchParams.get('scope') ?? '').split(/[ ,]+/);
+    expect(scopes).toContain('instagram_basic');
+    // Never a publishing or messaging scope: Proba boosts what the operator already posted.
+    expect(scopes.some((s) => /content_publish|manage_messages|pages_manage_posts/.test(s))).toBe(false);
+  });
+
+  it('uses a Graph API version that is not about to expire', () => {
+    const adapter = new MetaConnectionAdapter({ clientId: 'app_1', clientSecret: 'sec_1' });
+    const url = new URL(adapter.authorizeUrl({ state: 'st_1', redirectUri: 'http://localhost:3300/cb' }));
+    const major = Number(/^\/v(\d+)\.0\//.exec(url.pathname)?.[1]);
+    expect(major).toBeGreaterThanOrEqual(26);
   });
 
   it('exchanges code for long-lived token and lists ad accounts', async () => {

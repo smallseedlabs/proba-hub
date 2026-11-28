@@ -290,7 +290,7 @@ export const config = {
       clientSecretFile: (process.env.HUB_META_CLIENT_SECRET_FILE || '').trim(),
       redirectUri: (process.env.HUB_META_REDIRECT_URI || '').trim(),
       oauthBaseUrl: (process.env.HUB_META_OAUTH_BASE_URL || 'https://www.facebook.com').trim(),
-      graphApiBaseUrl: (process.env.HUB_META_GRAPH_API_BASE_URL || 'https://graph.facebook.com/v21.0').trim(),
+      graphApiBaseUrl: (process.env.HUB_META_GRAPH_API_BASE_URL || 'https://graph.facebook.com/v26.0').trim(),
     },
   },
 
