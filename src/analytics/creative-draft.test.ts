@@ -92,3 +92,13 @@ describe('plan cells', () => {
     expect(draft.plan?.cells).toBeUndefined();
   });
 });
+
+describe('plan grounding is kept for the card', () => {
+  it('keeps evidence refs and confidence from the gateway-checked draft', () => {
+    const d = draftFromParameters({
+      headline: 'h', body: 'b', landingPageUrl: 'https://x.test/r', researchArtifactId: '00000000-0000-4000-8000-000000000001', researchVersion: 1,
+      plan: { platform: 'meta', successMetric: 'clicks', reasons: {}, confidence: 'low', evidence: [{ decision: 'platforms', source: 'research', ref: 'f1', note: 'n' }, { decision: 'x', source: 'bogus', ref: 'r' }] },
+    })!;
+    expect(d.plan).toMatchObject({ confidence: 'low', evidence: [{ decision: 'platforms', source: 'research', ref: 'f1', note: 'n' }] });
+  });
+});

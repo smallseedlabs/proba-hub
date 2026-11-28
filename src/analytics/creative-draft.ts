@@ -40,6 +40,9 @@ export interface DraftPlan {
   /** One cell per platform the plan launches (sum of dailyBudget = plan.dailyBudget). Absent = one cell on plan.platform. */
   /** stage 2 = staged rollout: launched later, only when the first stage earns it (an approved expansion). */
   cells?: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; stage?: 2 }>;
+  /** Which examples / research / metrics drove each decision (gateway-validated refs); shown on the card. */
+  evidence?: Array<{ decision: string; source: 'example' | 'research' | 'metrics'; ref: string; note?: string }>;
+  confidence?: 'low' | 'medium' | 'high';
   reasons: Record<string, string>;
 }
 
@@ -60,8 +63,21 @@ function planFrom(raw: unknown): DraftPlan | undefined {
     ...(days ? { durationDays: days } : {}),
     ...(daily ? { dailyBudget: daily } : {}),
     ...(cellsFrom(raw.cells) ? { cells: cellsFrom(raw.cells) } : {}),
+    ...(evidenceFrom(raw.evidence) ? { evidence: evidenceFrom(raw.evidence) } : {}),
+    ...(raw.confidence === 'low' || raw.confidence === 'medium' || raw.confidence === 'high' ? { confidence: raw.confidence } : {}),
     reasons,
   };
+}
+
+function evidenceFrom(raw: unknown): DraftPlan['evidence'] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: NonNullable<DraftPlan['evidence']> = [];
+  for (const e of raw.slice(0, 12)) {
+    if (!isRecord(e) || typeof e.decision !== 'string' || typeof e.ref !== 'string') continue;
+    if (e.source !== 'example' && e.source !== 'research' && e.source !== 'metrics') continue;
+    out.push({ decision: e.decision.slice(0, 40), source: e.source, ref: e.ref.slice(0, 120), ...(typeof e.note === 'string' ? { note: e.note.slice(0, 200) } : {}) });
+  }
+  return out.length ? out : undefined;
 }
 
 function cellsFrom(raw: unknown): DraftPlan['cells'] | undefined {

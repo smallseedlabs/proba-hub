@@ -145,4 +145,17 @@ describe('goal optimiser (FAKE gateway/delivery, real Postgres)', () => {
     expect(again.moves.map((x) => x.status)).toEqual(['already_requested']);
     expect(expansions.length).toBe(n + 1);
   });
+
+  it('every cell with enough data is recorded as a retrievable outcome example (audit -> memory), with no free text', async () => {
+    const user = await createTestUser(app, 'rebal-examples');
+    const g = await goal(user, 10, { successMetric: 'clicks' });
+    await cell(user, g, 'meta', 5, { impressions: 2000, clicks: 40, spend: 5 });
+    await cell(user, g, 'reddit', 5, { impressions: 50, clicks: 0, spend: 0.5 });
+    await service.rebalanceGoal(user.userId, g, { trigger: 'manual' });
+    const rows = (
+      await pool.query(`SELECT payload FROM audit_outbox WHERE payload::text LIKE '%campaign_outcome%' AND payload::text LIKE '%' || $1 || '%'`, [g])
+    ).rows.map((r) => r.payload.details ?? r.payload.payload?.details);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ job: 'campaign_outcome', example: true, platform: 'meta', clicks: 40, impressions: 2000, ctr: 0.02 });
+  });
 });

@@ -15,7 +15,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_REBALANCE, planRebalance, type GoalMetric, type RebalanceCell, type RebalanceConfig, type RebalanceMove } from './rebalance.js';
+import { DEFAULT_REBALANCE, cellScore, hasMinData, planRebalance, type GoalMetric, type RebalanceCell, type RebalanceConfig, type RebalanceMove } from './rebalance.js';
 import { LAUNCH_GRANT_TTL_MS, parseOneClickBinding } from '../services/one-click.js';
 import type { PoolClient } from 'pg';
 import { pool, transaction } from '../db/client.js';
@@ -955,6 +955,7 @@ export class AnalyticsService {
 
     const cfg = { ...DEFAULT_REBALANCE, ...(this.options.rebalance ?? {}) };
     const planned = planRebalance({ cells, metric, ceiling, deferred, config: cfg });
+    await this.recordOutcomeExamples(userId, goalId, goal.thread_id, plan, metric, cells, cfg);
     const budgets = new Map(cells.filter((c) => c.state === 'live').map((c) => [c.probaCampaignId, c.dailyBudget ?? 0]));
     const results: Array<RebalanceMove & { status: string; proposalId?: string }> = [];
     // Cuts and pauses first so a raise only ever uses budget already freed.
@@ -1047,6 +1048,67 @@ export class AnalyticsService {
       { bestEffort: true }
     );
     return { mode: oneClick ? 'one_click' : 'approval', ceiling, reason: planned.reason, moves: results };
+  }
+
+  /**
+   * Every real campaign outcome becomes an example the brain can retrieve later: one audit event per cell with enough
+   * data (platform, plan choices, metrics, and a short postmortem against its sibling cells). proba-memory ingests
+   * brain.decision_made events; nothing here is a rule, it is evidence for the next plan.
+   */
+  private async recordOutcomeExamples(
+    userId: string,
+    goalId: string,
+    threadId: string,
+    plan: Record<string, unknown>,
+    metric: GoalMetric,
+    cells: RebalanceCell[],
+    cfg: RebalanceConfig
+  ): Promise<void> {
+    const scored = cells
+      .filter((c) => hasMinData(c, cfg))
+      .map((c) => ({ c, s: cellScore(metric, c.metrics) }))
+      .filter((x): x is { c: RebalanceCell; s: number } => x.s !== null);
+    const best = scored.length ? Math.max(...scored.map((x) => x.s)) : 0;
+    for (const { c, s } of scored) {
+      const m = c.metrics!;
+      const n = (v: unknown) => (typeof v === 'number' ? v : null);
+      const impressions = n(m.impressions);
+      const clicks = n(m.clicks);
+      const spend = n(m.spend);
+      const ctr = impressions && clicks !== null ? Number((clicks / impressions).toFixed(4)) : null;
+      const cpc = clicks && spend !== null ? Number((spend / clicks).toFixed(2)) : null;
+      const rank = scored.length > 1 ? (s >= best ? 'best cell' : `${Math.round((s / (best || 1)) * 100)}% of the best cell`) : 'only cell';
+      await this.options.audit.emit(
+        {
+          action: 'brain.decision_made',
+          outcome: 'success',
+          userId,
+          workspaceId: this.workspaceId,
+          goalId,
+          threadId,
+          target: { type: 'campaign', id: c.probaCampaignId },
+          details: {
+            job: 'campaign_outcome',
+            example: true,
+            platform: c.platform,
+            state: c.state,
+            successMetric: metric,
+            rollout: Array.isArray(plan.cells) && (plan.cells as Array<Record<string, unknown>>).some((x) => x.stage === 2) ? 'staged' : 'all_at_once',
+            cells: cells.length,
+            dailyBudget: c.dailyBudget ?? 0,
+            impressions: impressions ?? 0,
+            clicks: clicks ?? 0,
+            spend: spend ?? 0,
+            ...(ctr !== null ? { ctr } : {}),
+            ...(cpc !== null ? { cpc } : {}),
+            ...(typeof plan.confidence === 'string' ? { planConfidence: plan.confidence } : {}),
+            summary: `[${c.platform}] ${metric}: ${clicks ?? '?'} clicks / ${impressions ?? '?'} impressions for ${spend ?? '?'} spent (${rank}).`.slice(0, 200),
+            grantsSpend: false,
+          },
+        },
+        { bestEffort: true }
+      );
+    }
   }
 
   async scheduleTick(): Promise<{ attempted: number; coalesced: number; skipped: number }> {
