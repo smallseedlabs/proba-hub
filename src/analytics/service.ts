@@ -1978,13 +1978,29 @@ export class AnalyticsService {
     const summary = await this.latestCompletedSummary(userId, c.probaCampaignId);
     const rows = Array.isArray(summary?.metrics) ? (summary!.metrics as Record<string, unknown>[]) : [];
     const spent = rows.length ? rows.reduce((t, r) => t + (typeof r.spend === 'number' ? r.spend : 0), 0) : null;
-    return activationCapRefusal({
+    const base = activationCapRefusal({
       campaign: { platform: c.platform, providerCampaignId: c.providerCampaignId, currentDailyBudget: c.currentDailyBudget, currency: c.currency },
       approvedDaily,
       totalCap,
       spent,
       grant,
     });
+    if (base) return base;
+    // Goal daily cap across cells: Ads frees a paused cell's daily allocation, and this resume goes straight to the
+    // provider, so the Hub checks the goal's live total itself before turning a cell back on.
+    const goalDaily = typeof budget.daily === 'number' && budget.daily > 0 ? budget.daily : null;
+    if (goalDaily !== null && this.options.delivery) {
+      let others = 0;
+      for (const o of (await this.listCampaigns(userId)).filter((k) => k.goalId === c.goalId && k.probaCampaignId !== c.probaCampaignId)) {
+        const st = await this.options.delivery
+          .resolve({ workspaceId: this.workspaceId, userId, probaCampaignId: o.probaCampaignId, platform: o.platform, accountId: o.accountId, providerCampaignId: o.providerCampaignId })
+          .catch(() => null);
+        // Unknown state counts as live: fail closed.
+        if (st?.state !== 'paused' && st?.state !== 'rejected') others += o.currentDailyBudget ?? 0;
+      }
+      if (others + (c.currentDailyBudget ?? 0) > goalDaily + 1e-9) return 'goal_daily_cap_exceeded';
+    }
+    return null;
   }
 
   private async resumeCampaignList(

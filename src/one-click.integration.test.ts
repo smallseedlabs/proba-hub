@@ -121,7 +121,8 @@ describe('one-click launch', () => {
       cadenceMs: 6 * 60 * 60 * 1000,
       audit: getAudit(),
       delivery: {
-        resolve: async () => null,
+        // Ads creates every campaign PAUSED; a cell delivers only once it was resumed.
+        resolve: async (input: { probaCampaignId: string }) => ({ state: resumed.includes(input.probaCampaignId) ? 'delivering' : 'paused' }),
         resumeCampaign: async (input: { probaCampaignId: string }) => {
           resumed.push(input.probaCampaignId);
           return { ok: true, adsResumed: 1 };

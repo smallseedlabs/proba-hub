@@ -40,7 +40,13 @@ describe('goal optimiser (FAKE gateway/delivery, real Postgres)', () => {
       cadenceMs: 6 * 60 * 60 * 1000,
       audit: getAudit(),
       now: () => clock,
-      delivery: { resolve: async (i) => ({ state: states.get(i.probaCampaignId) ?? 'delivering' }) as never },
+      delivery: {
+        resolve: async (i) => ({ state: states.get(i.probaCampaignId) ?? 'delivering' }) as never,
+        resumeCampaign: async (i) => {
+          states.delete(i.probaCampaignId);
+          return { ok: true, adsResumed: 1 };
+        },
+      },
       expand: async (i) => {
         expansions.push({ platform: i.platform, dailyBudget: i.dailyBudget });
       },
@@ -157,5 +163,18 @@ describe('goal optimiser (FAKE gateway/delivery, real Postgres)', () => {
     ).rows.map((r) => r.payload.details ?? r.payload.payload?.details);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ job: 'campaign_outcome', example: true, platform: 'meta', clicks: 40, impressions: 2000, ctr: 0.02 });
+  });
+  it('a paused cell is resumed only when the goal live total stays under the goal daily cap', async () => {
+    const user = await createTestUser(app, 'rebal-resume');
+    const g = await goal(user, 10, { successMetric: 'clicks', dailyBudget: 10 });
+    const a = await cell(user, g, 'meta', 5, { impressions: 10, clicks: 1, spend: 1 });
+    const b = await cell(user, g, 'reddit', 5, { impressions: 10, clicks: 1, spend: 1 });
+    await pool.query(`UPDATE analytics_campaigns SET provider_campaign_id = 'prov-' || proba_campaign_id WHERE proba_campaign_id IN ($1, $2)`, [a, b]);
+    states.set(a, 'paused');
+    await pool.query('UPDATE analytics_campaigns SET current_daily_budget = 10 WHERE proba_campaign_id = $1', [b]);
+    await expect(service.resumeSingleCampaign(user.userId, a)).rejects.toMatchObject({ code: 'activation_over_caps' });
+    expect(states.get(a)).toBe('paused');
+    await pool.query('UPDATE analytics_campaigns SET current_daily_budget = 5 WHERE proba_campaign_id = $1', [b]);
+    expect((await service.resumeSingleCampaign(user.userId, a)).resumed).toBe(1);
   });
 });
