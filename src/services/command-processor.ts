@@ -1099,7 +1099,7 @@ export class CommandProcessor {
               target: { type: 'tool', id: output.tool },
               details: {
                 decision: output.needsApproval ? 'requires_approval' : 'allowed',
-                enforced: true,
+                enforced: false,
                 decidedBy: 'brain',
                 limit: null,
                 spent: output.costImpact.current,
