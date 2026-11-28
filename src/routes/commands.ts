@@ -8,6 +8,7 @@ import type { CommandProcessor } from '../services/command-processor.js';
 import { logger } from '../logger.js';
 import { pool, transaction } from '../db/client.js';
 import type { CommandResult } from '../types.js';
+import { parseOneClickBinding, type OneClickBinding } from '../services/one-click.js';
 import { getAudit } from '../audit/service.js';
 import { TRACE_HEADER, bindTraceId, currentTrace } from '../audit/trace.js';
 import type { PoolClient } from 'pg';
@@ -143,6 +144,21 @@ export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoute
             ? (envelope.payload as { planId?: string }).planId
             : undefined;
 
+      // One-click launch: the click's binding (exact amounts the card showed) is only honoured with a
+      // consumed spend-approval token for that ask, whatever the ask type.
+      const rawOneClick =
+        envelope.type === 'answer_ask' && (envelope.payload as { choice?: string }).choice === 'approve'
+          ? (body as { payload?: { values?: { oneClick?: unknown } } } | null)?.payload?.values?.oneClick
+          : undefined;
+      let oneClick: OneClickBinding | undefined;
+      if (rawOneClick !== undefined) {
+        const parsed = parseOneClickBinding(rawOneClick);
+        if (!parsed) {
+          return reply.code(400).send({ status: 'rejected', clientMsgId: envelope.clientMsgId, reason: 'invalid_one_click' });
+        }
+        oneClick = parsed;
+      }
+
       if (typeof verifySpendAskId === 'string') {
         const askResult = await pool.query<SpendAskRow>(
           `SELECT a.id, a.ask_type, a.risk, a.cost_effect
@@ -152,7 +168,10 @@ export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoute
           [verifySpendAskId, userId]
         );
         const askRow = askResult.rows[0];
-        if (askRow && isSpendAsk(askRow)) {
+        if (oneClick && !askRow) {
+          return reply.code(404).send({ status: 'rejected', clientMsgId: envelope.clientMsgId, reason: 'ask_not_found' });
+        }
+        if (askRow && (isSpendAsk(askRow) || oneClick)) {
           const verification = await verifyAndConsumeApprovalToken(pool, {
             token: rawApprovalToken,
             askId: askRow.id,
@@ -298,7 +317,7 @@ export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoute
       // setImmediate keeps the request's async context, so the processor audits
       // under the same traceId.
       setImmediate(() => {
-        processor.processCommand(userId, envelope).catch((error) => {
+        processor.processCommand(userId, envelope, oneClick ? { oneClick } : {}).catch((error) => {
           logger.error(
             { error, userId, clientMsgId: envelope.clientMsgId },
             'Command processing failed in background'

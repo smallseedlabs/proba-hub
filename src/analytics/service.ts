@@ -44,6 +44,7 @@ import {
   type WakeEvent,
 } from './reviewer.js';
 import { REVIEW_LOCKS } from './reviewer.js';
+import { activationCapRefusal, type OneClickBinding } from '../services/one-click.js';
 import type { CampaignDeliveryResolver, CampaignDeliveryStatus } from './delivery.js';
 
 export const AD_PLATFORMS = ['reddit', 'microsoft', 'google', 'meta'] as const;
@@ -1481,6 +1482,13 @@ export class AnalyticsService {
       throw Object.assign(new Error('campaign not found'), { statusCode: 404, code: 'campaign_not_found' });
     }
     const res = await this.resumeCampaignList(userId, campaigns, 'manual_platform_resume');
+    if (res.refused.length > 0 && res.resumed === 0) {
+      throw new AnalyticsError(
+        'activation_over_caps',
+        `Not activated: ${res.refused.map((r) => r.reason).join(', ')}. The campaign stays paused.`,
+        409
+      );
+    }
     if (res.resumed > 0) {
       await pool.query(
         `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
@@ -1681,16 +1689,91 @@ export class AnalyticsService {
     return { paused, failed };
   }
 
+  /**
+   * One-click launch: activate the one campaign the operator's grant created, only within the
+   * amounts the click approved (and the goal's caps). Returns why not, instead of throwing.
+   */
+  async activateWithGrant(input: {
+    userId: string;
+    goalId: string;
+    probaCampaignId: string;
+    grant: OneClickBinding;
+  }): Promise<{ ok: boolean; reason?: string }> {
+    const campaigns = (
+      await pool.query(
+        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND goal_id = $4 AND provider_campaign_id IS NOT NULL`,
+        [this.workspaceId, input.userId, input.probaCampaignId, input.goalId]
+      )
+    ).rows.map(campaignRow);
+    if (campaigns.length !== 1) return { ok: false, reason: 'campaign_not_found' };
+    const res = await this.resumeCampaignList(input.userId, campaigns, 'one_click_launch', input.grant);
+    if (res.resumed !== 1) return { ok: false, reason: res.refused[0]?.reason ?? 'activation_failed' };
+    await pool.query(
+      `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
+      [this.workspaceId, input.userId, input.probaCampaignId]
+    );
+    await pool.query(`UPDATE goals SET status = 'active', updated_at = now() WHERE id = $1 AND user_id = $2`, [input.goalId, input.userId]);
+    return { ok: true };
+  }
+
+  /** Server-side cap guard: why this campaign may not be activated now, or null. */
+  private async activationRefusal(userId: string, c: AnalyticsCampaign, grant?: OneClickBinding): Promise<string | null> {
+    const goal = (
+      await pool.query<{ budget: unknown; plan: unknown }>(
+        `SELECT budget, approved_plan AS plan FROM goals WHERE id = $1 AND user_id = $2`,
+        [c.goalId, userId]
+      )
+    ).rows[0];
+    if (!goal) return 'goal_not_found';
+    const budget = asRecord(goal.budget) ?? {};
+    const plan = asRecord(goal.plan) ?? {};
+    const approvedDaily =
+      typeof plan.dailyBudget === 'number' ? plan.dailyBudget : typeof budget.daily === 'number' ? budget.daily : null;
+    const totalCap = typeof budget.total === 'number' ? budget.total : null;
+    const summary = await this.latestCompletedSummary(userId, c.probaCampaignId);
+    const rows = Array.isArray(summary?.metrics) ? (summary!.metrics as Record<string, unknown>[]) : [];
+    const spent = rows.length ? rows.reduce((t, r) => t + (typeof r.spend === 'number' ? r.spend : 0), 0) : null;
+    return activationCapRefusal({
+      campaign: { platform: c.platform, providerCampaignId: c.providerCampaignId, currentDailyBudget: c.currentDailyBudget, currency: c.currency },
+      approvedDaily,
+      totalCap,
+      spent,
+      grant,
+    });
+  }
+
   private async resumeCampaignList(
     userId: string,
     campaigns: AnalyticsCampaign[],
-    reasonTag: 'manual_goal_resume' | 'manual_platform_resume'
-  ): Promise<{ resumed: number; failed: number }> {
+    reasonTag: 'manual_goal_resume' | 'manual_platform_resume' | 'one_click_launch',
+    grant?: OneClickBinding
+  ): Promise<{ resumed: number; failed: number; refused: Array<{ probaCampaignId: string; reason: string }> }> {
     const resumeFn = this.options.delivery?.resumeCampaign?.bind(this.options.delivery);
-    if (!resumeFn) return { resumed: 0, failed: 0 };
+    const refused: Array<{ probaCampaignId: string; reason: string }> = [];
+    if (!resumeFn) return { resumed: 0, failed: 0, refused };
     let resumed = 0;
     let failed = 0;
     for (const c of campaigns) {
+      const refusal = await this.activationRefusal(userId, c, grant);
+      if (refusal) {
+        refused.push({ probaCampaignId: c.probaCampaignId, reason: refusal });
+        await this.options.audit.emit(
+          {
+            action: 'campaign.resumed',
+            outcome: 'denied',
+            userId,
+            workspaceId: this.workspaceId,
+            goalId: c.goalId,
+            threadId: c.threadId,
+            target: { type: 'campaign', id: c.probaCampaignId },
+            tags: [reasonTag],
+            errorCode: refusal,
+            details: { probaCampaignId: c.probaCampaignId, platform: c.platform, reason: refusal },
+          },
+          { bestEffort: true }
+        );
+        continue;
+      }
       const res = await resumeFn({
         workspaceId: this.workspaceId,
         userId,
@@ -1716,7 +1799,8 @@ export class AnalyticsService {
               platform: c.platform,
               providerCampaignId: c.providerCampaignId,
               adsResumed: res.adsResumed,
-              manualOverride: true,
+              manualOverride: reasonTag !== 'one_click_launch',
+              ...(grant ? { via: 'one_click_grant', grantedDaily: grant.dailyBudget, grantedLifetime: grant.lifetimeBudget } : {}),
             },
           },
           { bestEffort: true }
@@ -1725,7 +1809,7 @@ export class AnalyticsService {
         failed += 1;
       }
     }
-    return { resumed, failed };
+    return { resumed, failed, refused };
   }
 
   // ---------------------------------------------------------------- helpers
