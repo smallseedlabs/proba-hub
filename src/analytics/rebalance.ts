@@ -8,7 +8,7 @@
  * - The total daily budget never goes above the ceiling (goal daily cap, and the grant total in one-click).
  * - A raise only goes to the stronger cell, and only into headroom under the ceiling (budget a cut or pause freed,
  *   or room the grant/goal already allows); it never takes the total above the ceiling.
- * - A raise is at most double the current daily budget; a cut never goes below the minimum cell budget.
+ * - A raise is at most double the current daily budget; a cut never goes below a configured minCellDaily (default 0 — no invented floor).
  * - A cell the platform rejected is paused; its budget is not re-used here.
  * - A staged plan expands to its next cell only after the live cells have the minimum data and results.
  */
@@ -36,7 +36,7 @@ export interface RebalanceConfig {
   pauseBelow: number;
 }
 
-export const DEFAULT_REBALANCE: RebalanceConfig = { minImpressions: 300, minSpend: 2, minCellDaily: 5, cutBelow: 0.8, pauseBelow: 0.5 };
+export const DEFAULT_REBALANCE: RebalanceConfig = { minImpressions: 300, minSpend: 2, minCellDaily: 0, cutBelow: 0.8, pauseBelow: 0.5 };
 
 export type RebalanceMove =
   | { kind: 'pause'; probaCampaignId: string; platform: string; reason: string }
