@@ -5,7 +5,7 @@ import { buildApp } from './app.js';
 import { pool } from './db/client.js';
 import { createFakeFirebaseIssuer } from './auth/firebase-testing.js';
 import { createFirebaseTokenVerifier } from './auth/firebase.js';
-import { waitForEvents } from './test-helpers.js';
+import { waitForEvents, withApprovalToken } from './test-helpers.js';
 
 /**
  * The flow exactly as proba-web drives it: Firebase sign-in exchanged for a
@@ -50,7 +50,7 @@ describe('Web client flow (happy_path)', () => {
       method: 'POST',
       url: '/v1/commands',
       headers: { authorization: `Bearer ${token}` },
-      payload: body as Record<string, unknown>,
+      payload: await withApprovalToken(app, token, body as Record<string, unknown>),
     });
     expect(res.statusCode).toBe(202);
     expect(JSON.parse(res.body).status).toBe('accepted');

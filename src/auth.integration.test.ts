@@ -57,7 +57,7 @@ describe('POST /v1/auth/session', () => {
     const body = JSON.parse(res.body);
     expect(typeof body.token).toBe('string');
     expect(body.token).not.toBe(idToken);
-    expect(body.user).toEqual({ id: expect.any(String), email: address, name: 'Ana Example' });
+    expect(body.user).toEqual({ id: expect.any(String), email: address, name: 'Ana Example', role: 'operator' });
     expect(body.workspaces).toEqual([{ id: 'seedbed', name: 'Seedbed' }]);
     expect(new Date(body.expiresAt).getTime()).toBeGreaterThan(Date.now());
 

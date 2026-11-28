@@ -133,6 +133,7 @@ export function createGoalCommand(threadId: string, title = 'Test goal', clientM
 }
 
 export async function postCommand(app: FastifyInstance, token: string, command: unknown) {
+  command = await withApprovalToken(app, token, command);
   const response = await app.inject({
     method: 'POST',
     url: '/v1/commands',
@@ -140,6 +141,33 @@ export async function postCommand(app: FastifyInstance, token: string, command: 
     payload: command as Record<string, unknown>,
   });
   return { statusCode: response.statusCode, body: JSON.parse(response.body) };
+}
+
+/**
+ * Mirrors the web's explicit approve click (H0-02b): before an approve/edit answer or an
+ * approve_plan, mint the single-use approval token for that ask and attach it, exactly as
+ * proba-web does on the operator's click. Anything else is returned unchanged, so tests of
+ * missing/forged tokens keep building their commands by hand.
+ */
+export async function withApprovalToken<T>(app: FastifyInstance, token: string, command: T): Promise<T> {
+  const c = command as { type?: string; payload?: Record<string, unknown> };
+  const p = c.payload ?? {};
+  const askId =
+    c.type === 'answer_ask' && (p.choice === 'approve' || p.choice === 'edit')
+      ? p.askId
+      : c.type === 'approve_plan' && p.approved !== false
+        ? p.planId
+        : undefined;
+  if (typeof askId !== 'string' || 'approvalToken' in p) return command;
+  const res = await app.inject({
+    method: 'POST',
+    url: `/v1/asks/${askId}/approval-token`,
+    headers: { authorization: `Bearer ${token}` },
+  });
+  // Unknown ask (e.g. a random planId): let /v1/commands decide, as it would for the web.
+  if (res.statusCode !== 200) return command;
+  const { token: approvalToken } = JSON.parse(res.body) as { token: string };
+  return { ...c, payload: { ...p, approvalToken } } as T;
 }
 
 // ---------------------------------------------------------------------------

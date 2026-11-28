@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app.js';
 import { pool } from './db/client.js';
-import { createTestUser, waitForCommandStatus, waitForEvents, type TestUser } from './test-helpers.js';
+import { createTestUser, waitForCommandStatus, waitForEvents, withApprovalToken, type TestUser } from './test-helpers.js';
 import type { BrainPort } from './types.js';
 import { GatewayClientError } from './brain/gateway-client.js';
 
@@ -19,7 +19,7 @@ async function send(
     method: 'POST',
     url: '/v1/commands',
     headers: { authorization: `Bearer ${user.token}` },
-    payload: { kind: 'command', clientMsgId, type, threadId: user.threadId, payload, sentAt: new Date().toISOString() },
+    payload: await withApprovalToken(app, user.token, { kind: 'command', clientMsgId, type, threadId: user.threadId, payload, sentAt: new Date().toISOString() }),
   });
   expect(JSON.parse(res.body).status).toBe('accepted');
   await waitForCommandStatus(user.userId, clientMsgId, status, { timeout: 10000 });
