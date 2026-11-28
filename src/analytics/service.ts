@@ -15,6 +15,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_REBALANCE, planRebalance, type GoalMetric, type RebalanceCell, type RebalanceConfig, type RebalanceMove } from './rebalance.js';
+import { LAUNCH_GRANT_TTL_MS, parseOneClickBinding } from '../services/one-click.js';
 import type { PoolClient } from 'pg';
 import { pool, transaction } from '../db/client.js';
 import type { HubAudit } from '../audit/service.js';
@@ -157,6 +159,12 @@ export interface AnalyticsServiceOptions {
   delivery?: CampaignDeliveryResolver | null;
   audit: HubAudit;
   now?: () => Date;
+  /**
+   * Staged rollout: ask the brain (on the goal thread) to create the next-stage cell. The create it
+   * proposes is approved like any create: by a released one-click cell grant, or by the owner's card.
+   */
+  expand?: (input: { userId: string; threadId: string; goalId: string; platform: string; dailyBudget: number; reason: string }) => Promise<void>;
+  rebalance?: Partial<RebalanceConfig>;
 }
 
 const ACTION_VERBS = new Set(['ads.pause_campaign', 'ads.update_campaign']);
@@ -468,7 +476,7 @@ export class AnalyticsService {
   async runReview(
     userId: string,
     probaCampaignId: string,
-    opts: { trigger: 'schedule' | 'manual'; intent?: ReviewIntent; dailyBudget?: number }
+    opts: { trigger: 'schedule' | 'manual'; intent?: ReviewIntent; dailyBudget?: number; rebalanceCeiling?: number }
   ): Promise<AnalyticsReview> {
     const campaign = await this.getCampaign(userId, probaCampaignId);
     if (opts.trigger === 'schedule' && !campaign.reviewEnabled) {
@@ -498,6 +506,14 @@ export class AnalyticsService {
       }
       if (dailyBudget === undefined || !(dailyBudget > 0) || dailyBudget >= campaign.currentDailyBudget) {
         throw new AnalyticsError('cap_not_decrease', 'a cap proposal must be a decrease from the current daily budget');
+      }
+    }
+    if (intent === 'propose_raise') {
+      if (campaign.currentDailyBudget === null || dailyBudget === undefined || !(dailyBudget > campaign.currentDailyBudget)) {
+        throw new AnalyticsError('raise_not_increase', 'a raise proposal must increase a known daily budget');
+      }
+      if (!(typeof opts.rebalanceCeiling === 'number' && opts.rebalanceCeiling >= dailyBudget)) {
+        throw new AnalyticsError('raise_over_ceiling', 'a raise must stay inside the goal headroom');
       }
     }
 
@@ -556,11 +572,12 @@ export class AnalyticsService {
           ...(campaign.providerCampaignId ? { providerCampaignId: campaign.providerCampaignId } : {}),
           ...(deliveryStatus ? { deliveryStatus } : {}),
           reviewIntent: intent,
-          ...(intent === 'propose_cap'
+          ...(intent === 'propose_cap' || intent === 'propose_raise'
             ? {
                 dailyBudget,
                 currentDailyBudget: campaign.currentDailyBudget,
                 ...(campaign.currency ? { currency: campaign.currency } : {}),
+                ...(intent === 'propose_raise' ? { rebalanceCeiling: opts.rebalanceCeiling } : {}),
               }
             : {}),
         },
@@ -877,6 +894,161 @@ export class AnalyticsService {
   // ---------------------------------------------------------------- schedule
 
   /** One scheduler pass across all users' enabled campaigns. Coalesced per window. */
+  // ---------------------------------------------------------------- goal optimiser
+
+  /**
+   * Compare a goal's cells on the goal metric and act: cut/pause the weaker, raise the stronger with the
+   * freed budget, pause a cell the platform rejected, expand a staged plan. Every move is an analytics
+   * proposal (gateway evaluator + Ads ledger re-check). It is approved automatically only when the goal was
+   * launched with one click and the move stays inside that grant's total; otherwise it waits for the owner.
+   */
+  async rebalanceGoal(
+    userId: string,
+    goalId: string,
+    opts: { trigger: 'schedule' | 'manual' }
+  ): Promise<{ mode: 'one_click' | 'approval'; ceiling: number | null; reason: string; moves: Array<RebalanceMove & { status: string; proposalId?: string }> }> {
+    const goal = (
+      await pool.query<{ thread_id: string; budget: { daily?: number; currency?: string } | null; approved_plan: Record<string, unknown> | null }>(
+        `SELECT thread_id, budget, to_jsonb(g) -> 'approved_plan' AS approved_plan FROM goals g WHERE id = $1 AND user_id = $2`,
+        [goalId, userId]
+      )
+    ).rows[0];
+    if (!goal) throw new AnalyticsError('goal_not_found', 'goal not found', 404);
+    const state = await getExecutionState(userId);
+    if (state !== 'running') return { mode: 'approval', ceiling: null, reason: `execution is ${state}`, moves: [] };
+    const plan = goal.approved_plan ?? {};
+    const metric = (typeof plan.successMetric === 'string' ? plan.successMetric : 'clicks') as GoalMetric;
+    const campaigns = (await this.listCampaigns(userId)).filter((c) => c.goalId === goalId);
+    const grants = (
+      await pool.query<{ id: string; status: string; binding: unknown }>(
+        `SELECT id, status, binding FROM launch_grants WHERE goal_id = $1 AND user_id = $2 AND status IN ('used', 'deferred', 'pending', 'claimed', 'activating')`,
+        [goalId, userId]
+      )
+    ).rows;
+    const oneClick = grants.some((g) => g.status === 'used');
+    const grantTotal = grants.reduce((s, g) => s + (parseOneClickBinding(g.binding)?.dailyBudget ?? 0), 0);
+    const goalDaily = typeof goal.budget?.daily === 'number' && goal.budget.daily > 0 ? goal.budget.daily : null;
+    const ceilings = [goalDaily, oneClick ? grantTotal : null].filter((n): n is number => typeof n === 'number' && n > 0);
+    if (ceilings.length === 0) return { mode: oneClick ? 'one_click' : 'approval', ceiling: null, reason: 'no goal daily cap; nothing moves without one', moves: [] };
+    const ceiling = Math.min(...ceilings);
+
+    const cells: RebalanceCell[] = [];
+    for (const c of campaigns) {
+      const delivery = this.options.delivery
+        ? await this.options.delivery
+            .resolve({ workspaceId: this.workspaceId, userId, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
+            .catch(() => null)
+        : null;
+      cells.push({
+        probaCampaignId: c.probaCampaignId,
+        platform: c.platform,
+        state: delivery?.state === 'rejected' ? 'rejected' : delivery?.state === 'paused' ? 'paused' : 'live',
+        dailyBudget: c.currentDailyBudget,
+        metrics: metricTotalsOf(await this.latestCompletedSummary(userId, c.probaCampaignId)),
+      });
+    }
+    const planCellsRaw = Array.isArray(plan.cells) ? (plan.cells as Array<Record<string, unknown>>) : [];
+    const deferred = planCellsRaw
+      .filter((c) => c.stage === 2 && typeof c.platform === 'string' && typeof c.dailyBudget === 'number')
+      .filter((c) => !campaigns.some((k) => k.platform === c.platform))
+      .map((c) => ({ platform: String(c.platform), dailyBudget: Number(c.dailyBudget) }));
+
+    const cfg = { ...DEFAULT_REBALANCE, ...(this.options.rebalance ?? {}) };
+    const planned = planRebalance({ cells, metric, ceiling, deferred, config: cfg });
+    const budgets = new Map(cells.filter((c) => c.state === 'live').map((c) => [c.probaCampaignId, c.dailyBudget ?? 0]));
+    const results: Array<RebalanceMove & { status: string; proposalId?: string }> = [];
+    // Cuts and pauses first so a raise only ever uses budget already freed.
+    const ordered = [...planned.moves].sort((a, b) => rank(a) - rank(b));
+    let cutPending = false;
+    for (const move of ordered) {
+      try {
+        if (move.kind === 'expand') {
+          const marked = await pool.query(
+            `INSERT INTO goal_expansions (goal_id, platform) VALUES ($1, $2) ON CONFLICT (goal_id, platform) DO NOTHING RETURNING goal_id`,
+            [goalId, move.platform]
+          );
+          if (!marked.rowCount) {
+            results.push({ ...move, status: 'already_requested' });
+            continue;
+          }
+          if (oneClick) {
+            await pool.query(
+              `UPDATE launch_grants SET status = 'pending', expires_at = $3
+               WHERE goal_id = $1 AND status = 'deferred' AND binding->>'platform' = $2`,
+              [goalId, move.platform, new Date(this.now().getTime() + LAUNCH_GRANT_TTL_MS).toISOString()]
+            );
+          }
+          await this.options.expand?.({ userId, threadId: goal.thread_id, goalId, platform: move.platform, dailyBudget: move.dailyBudget, reason: move.reason });
+          results.push({ ...move, status: oneClick ? 'expanding_auto' : 'expanding_needs_approval' });
+          continue;
+        }
+        const intent: ReviewIntent = move.kind === 'pause' ? 'propose_pause' : move.to < move.from ? 'propose_cap' : 'propose_raise';
+        if (intent === 'propose_raise' && cutPending) {
+          // The owner has not approved the cut yet: the raise is proposed on a later pass, so the total never
+          // goes above the ceiling whatever they decide.
+          results.push({ ...move, status: 'waits_for_cut' });
+          continue;
+        }
+        let rebalanceCeiling: number | undefined;
+        if (intent === 'propose_raise' && move.kind === 'set_budget') {
+          const others = [...budgets.entries()].filter(([id]) => id !== move.probaCampaignId).reduce((s, [, v]) => s + v, 0);
+          rebalanceCeiling = Math.round((ceiling - others) * 100) / 100;
+        }
+        const review = await this.runReview(userId, move.probaCampaignId, {
+          trigger: 'manual',
+          intent,
+          ...(move.kind === 'set_budget' ? { dailyBudget: move.to } : {}),
+          ...(rebalanceCeiling !== undefined ? { rebalanceCeiling } : {}),
+        });
+        const proposal = (
+          await pool.query<{ id: string }>(`SELECT id FROM analytics_proposals WHERE review_id = $1 AND status = 'pending' LIMIT 1`, [review.id])
+        ).rows[0];
+        if (!proposal) {
+          results.push({ ...move, status: `not_proposed:${review.errorCode ?? review.outcome ?? review.status}` });
+          continue;
+        }
+        if (!oneClick) {
+          if (intent !== 'propose_raise') cutPending = true;
+          results.push({ ...move, status: 'awaiting_approval', proposalId: proposal.id });
+          continue;
+        }
+        const done = await this.decide(userId, proposal.id, 'approve');
+        if (done.status === 'executed') {
+          if (move.kind === 'pause') budgets.delete(move.probaCampaignId);
+          else budgets.set(move.probaCampaignId, move.to);
+        }
+        results.push({ ...move, status: done.status, proposalId: proposal.id });
+        if (done.status !== 'executed' && intent !== 'propose_raise') break; // a failed cut frees nothing; stop before any raise
+      } catch (error) {
+        results.push({ ...move, status: `error:${error instanceof AnalyticsError ? error.code : 'failed'}` });
+        if (move.kind !== 'set_budget' || move.to < move.from) break;
+      }
+    }
+    await this.options.audit.emit(
+      {
+        action: 'brain.decision_made',
+        outcome: 'success',
+        userId,
+        workspaceId: this.workspaceId,
+        goalId,
+        threadId: goal.thread_id,
+        target: { type: 'goal', id: goalId },
+        details: {
+          job: 'goal_rebalance',
+          trigger: opts.trigger,
+          mode: oneClick ? 'one_click' : 'approval',
+          metric,
+          ceiling,
+          reason: planned.reason,
+          moves: results.map((m) => ({ kind: m.kind, platform: m.platform, status: m.status, ...(m.kind === 'set_budget' ? { from: m.from, to: m.to } : {}), ...(m.kind === 'expand' ? { dailyBudget: m.dailyBudget } : {}) })),
+          grantsSpend: false,
+        },
+      },
+      { bestEffort: true }
+    );
+    return { mode: oneClick ? 'one_click' : 'approval', ceiling, reason: planned.reason, moves: results };
+  }
+
   async scheduleTick(): Promise<{ attempted: number; coalesced: number; skipped: number }> {
     const brain = this.options.reviewer === 'brain';
     // Brain reviewer: only campaigns whose chosen check time has come (first look after the minimum interval).
@@ -910,6 +1082,17 @@ export class AnalyticsService {
           'scheduled analytics review skipped'
         );
       }
+    }
+    // After the metrics sync: optimise each goal with more than one cell, or a staged plan, once per tick.
+    const goals = new Map<string, string>();
+    for (const row of due.rows) {
+      const g = (await pool.query<{ goal_id: string }>('SELECT goal_id FROM analytics_campaigns WHERE proba_campaign_id = $1', [row.proba_campaign_id])).rows[0];
+      if (g?.goal_id) goals.set(g.goal_id, row.user_id);
+    }
+    for (const [goalId, userId] of goals) {
+      await this.rebalanceGoal(userId, goalId, { trigger: 'schedule' }).catch((error) =>
+        logger.warn({ goalId, err: error instanceof Error ? error.message : error }, 'goal rebalance skipped')
+      );
     }
     await this.options.audit.emit(
       {
@@ -1871,4 +2054,10 @@ export class AnalyticsService {
       { tx: client }
     );
   }
+}
+
+function rank(m: RebalanceMove): number {
+  if (m.kind === 'pause') return 0;
+  if (m.kind === 'set_budget') return m.to < m.from ? 1 : 2;
+  return 3;
 }

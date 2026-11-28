@@ -96,7 +96,7 @@ export class FakeAnalyticsGatewayClient implements GatewayClient {
       const argsHash = hash(args);
       proposal = { verb, args, argsHash, grantsSpend: false, dryRun: true };
       this.latest.set(probaCampaignId, { decisionId, probaCampaignId, verb, args, argsHash });
-    } else if (intent === 'propose_pause' || intent === 'propose_cap') {
+    } else if (intent === 'propose_pause' || intent === 'propose_cap' || intent === 'propose_raise') {
       const verb = intent === 'propose_pause' ? 'ads.pause_campaign' : 'ads.update_campaign';
       const args =
         intent === 'propose_pause'

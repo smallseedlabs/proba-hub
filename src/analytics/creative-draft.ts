@@ -38,7 +38,8 @@ export interface DraftPlan {
   /** Daily budget the brain planned inside the goal spend caps (goal currency). */
   dailyBudget?: number;
   /** One cell per platform the plan launches (sum of dailyBudget = plan.dailyBudget). Absent = one cell on plan.platform. */
-  cells?: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number }>;
+  /** stage 2 = staged rollout: launched later, only when the first stage earns it (an approved expansion). */
+  cells?: Array<{ platform: 'reddit' | 'meta'; dailyBudget: number; stage?: 2 }>;
   reasons: Record<string, string>;
 }
 
@@ -71,8 +72,10 @@ function cellsFrom(raw: unknown): DraftPlan['cells'] | undefined {
     const platform = c.platform === 'meta' || c.platform === 'reddit' ? c.platform : null;
     const d = typeof c.dailyBudget === 'number' && Number.isFinite(c.dailyBudget) && c.dailyBudget > 0 ? c.dailyBudget : null;
     if (!platform || !d || out.some((x) => x.platform === platform)) return undefined;
-    out.push({ platform, dailyBudget: d });
+    out.push({ platform, dailyBudget: d, ...(c.stage === 2 ? { stage: 2 as const } : {}) });
   }
+  // A staged plan still launches something now.
+  if (!out.some((c) => c.stage !== 2)) return undefined;
   return out;
 }
 

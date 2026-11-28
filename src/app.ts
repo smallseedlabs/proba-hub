@@ -14,7 +14,9 @@ import { startAuditRelay, stopAuditRelay } from './audit/relay.js';
 import { startAskExpiryJob, stopAskExpiryJob } from './services/ask-expiry.js';
 import { CommandProcessor } from './services/command-processor.js';
 import { createGatewayRuntime, createRuntimeBrain } from './brain/factory.js';
-import { AnalyticsService } from './analytics/service.js';
+import { randomUUID } from 'node:crypto';
+import type { CommandEnvelope } from '@smallseedlabs/proba-protocol';
+import { AnalyticsService, type AnalyticsServiceOptions } from './analytics/service.js';
 import { HubCampaignDeliveryResolver } from './analytics/delivery.js';
 import { startAnalyticsScheduler, stopAnalyticsScheduler } from './analytics/scheduler.js';
 import { assertAnalyticsProductionGuards } from './analytics/production-guards.js';
@@ -111,6 +113,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   const connections = options.connections !== undefined ? options.connections : await createConnectionsRuntime();
 
   let analytics = options.analytics;
+  // Staged rollout expansion asks the brain on the goal thread; bound once the processor exists.
+  let expandVia: AnalyticsServiceOptions['expand'];
   if (analytics === undefined) {
     const runtime = await createGatewayRuntime();
     analytics = runtime
@@ -128,6 +132,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
             redditAdsApiBaseUrl: config.connections.reddit.adsApiBaseUrl,
           }),
           audit: getAudit(),
+          expand: (input) => (expandVia ? expandVia(input) : Promise.resolve()),
         })
       : null;
   }
@@ -191,6 +196,21 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   fastify.decorate('contextClient', contextClient);
   fastify.decorate('assertionAuth', assertionAuth);
+  expandVia = async (input) => {
+    await processor.processCommand(input.userId, {
+      kind: 'command',
+      type: 'send_message',
+      clientMsgId: randomUUID(),
+      threadId: input.threadId,
+      sentAt: new Date().toISOString(),
+      payload: {
+        text:
+          `Staged rollout: ${input.reason}. Create the next plan cell now: one ads.create_campaign on ${input.platform} at ${input.dailyBudget}/day ` +
+          '(same landing page, currency and approved creative; lifetimeBudget = dailyBudget x the plan durationDays).',
+        expansion: { goalId: input.goalId, platform: input.platform, dailyBudget: input.dailyBudget },
+      },
+    } as CommandEnvelope);
+  };
   fastify.decorate('commandProcessor', processor);
 
   if (options.startBackgroundJobs !== false) {

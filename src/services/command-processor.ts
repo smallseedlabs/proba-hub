@@ -48,6 +48,7 @@ import {
   parseOneClickBinding,
   checkPlanBinding,
   cellGrants,
+  planRunDays,
   type OneClickBinding,
   type OneClickPlanBinding,
 } from './one-click.js';
@@ -653,8 +654,8 @@ export class CommandProcessor {
         const now = this.now();
         for (const [cellIndex, cell] of cellGrants(opts.oneClick).entries()) {
           await client.query(
-            `INSERT INTO launch_grants (user_id, thread_id, goal_id, plan_ask_id, cell_index, binding, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            `INSERT INTO launch_grants (user_id, thread_id, goal_id, plan_ask_id, cell_index, binding, status, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $8, $7)`,
             [
               userId,
               envelope.threadId,
@@ -662,7 +663,9 @@ export class CommandProcessor {
               answerPayload.askId,
               cellIndex,
               toJsonb(cell),
-              new Date(now.getTime() + LAUNCH_GRANT_TTL_MS).toISOString(),
+              // A staged cell is held until an approved expansion releases it, at most for the plan's run.
+              new Date(now.getTime() + (cell.stage === 2 ? planRunDays(creativeAnswer?.plan) * 86_400_000 : LAUNCH_GRANT_TTL_MS)).toISOString(),
+              cell.stage === 2 ? 'deferred' : 'pending',
             ]
           );
         }

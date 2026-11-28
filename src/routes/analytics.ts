@@ -370,6 +370,21 @@ export async function analyticsRoutes(fastify: FastifyInstance, options: Analyti
     }
   );
 
+  // Run the goal optimiser now (it also runs after each scheduled metrics sync). Moves follow the approval policy.
+  fastify.post<{ Params: { goalId: string } }>(
+    '/goals/:goalId/rebalance',
+    { onRequest: [fastify.authenticate], schema: { params: { type: 'object', properties: { goalId: uuid } } } },
+    async (request, reply) => {
+      const service = need(reply);
+      if (!service) return;
+      try {
+        return reply.send(await service.rebalanceGoal(request.user!.id, request.params.goalId, { trigger: 'manual' }));
+      } catch (error) {
+        return sendError(reply, error);
+      }
+    }
+  );
+
   // Manual override: pause all platform campaigns under a single Proba goal.
   fastify.post<{ Params: { goalId: string } }>(
     '/goals/:goalId/pause',
