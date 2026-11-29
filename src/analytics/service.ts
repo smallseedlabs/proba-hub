@@ -930,9 +930,6 @@ export class AnalyticsService {
     const rawBudget = goal.budget as { daily?: number; total?: number; currency?: string } | null | undefined;
     const goalTotal = typeof rawBudget?.total === 'number' && rawBudget.total > 0 ? rawBudget.total : null;
     const goalDaily = goalTotal ?? (typeof rawBudget?.daily === 'number' && rawBudget.daily > 0 ? rawBudget.daily : null);
-    const ceilings = [goalDaily, oneClick ? grantTotal : null].filter((n): n is number => typeof n === 'number' && n > 0);
-    if (ceilings.length === 0) return { mode: oneClick ? 'one_click' : 'approval', ceiling: null, reason: 'no goal daily cap; nothing moves without one', moves: [] };
-    const ceiling = Math.min(...ceilings);
 
     const cells: RebalanceCell[] = [];
     for (const c of campaigns) {
@@ -949,6 +946,19 @@ export class AnalyticsService {
         metrics: metricTotalsOf(await this.latestCompletedSummary(userId, c.probaCampaignId)),
       });
     }
+    const totalSpent = cells.reduce(
+      (s, c) => s + (typeof c.metrics?.spend === 'number' && Number.isFinite(c.metrics.spend) ? c.metrics.spend : 0),
+      0
+    );
+    const remainingTotal = goalTotal !== null ? Math.max(0, Math.round((goalTotal - totalSpent) * 100) / 100) : null;
+    if (remainingTotal !== null && remainingTotal <= 0) {
+      return { mode: oneClick ? 'one_click' : 'approval', ceiling: 0, reason: 'goal lifetime budget exhausted', moves: [] };
+    }
+    const ceilings = [goalDaily, remainingTotal, oneClick ? grantTotal : null].filter(
+      (n): n is number => typeof n === 'number' && n > 0
+    );
+    if (ceilings.length === 0) return { mode: oneClick ? 'one_click' : 'approval', ceiling: null, reason: 'no goal daily cap; nothing moves without one', moves: [] };
+    const ceiling = Math.min(...ceilings);
     const planCellsRaw = Array.isArray(plan.cells) ? (plan.cells as Array<Record<string, unknown>>) : [];
     const deferred = planCellsRaw
       .filter((c) => c.stage === 2 && typeof c.platform === 'string' && typeof c.dailyBudget === 'number')
