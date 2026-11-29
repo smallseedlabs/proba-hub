@@ -938,12 +938,22 @@ export class AnalyticsService {
             .resolve({ workspaceId: this.workspaceId, userId, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
             .catch(() => null)
         : null;
+      const summaryMetrics = metricTotalsOf(await this.latestCompletedSummary(userId, c.probaCampaignId));
+      const nm = delivery?.nativeMetrics;
+      const metrics = nm
+        ? {
+            impressions: typeof nm.impressions === 'number' ? nm.impressions : 0,
+            clicks: typeof nm.clicks === 'number' ? nm.clicks : 0,
+            spend: typeof nm.spend === 'number' ? nm.spend : 0,
+            conversions: typeof nm.conversions === 'number' ? nm.conversions : 0,
+          }
+        : summaryMetrics;
       cells.push({
         probaCampaignId: c.probaCampaignId,
         platform: c.platform,
         state: delivery?.state === 'rejected' ? 'rejected' : delivery?.state === 'paused' ? 'paused' : 'live',
         dailyBudget: c.currentDailyBudget,
-        metrics: metricTotalsOf(await this.latestCompletedSummary(userId, c.probaCampaignId)),
+        metrics,
       });
     }
     const totalSpent = cells.reduce(
@@ -952,7 +962,10 @@ export class AnalyticsService {
     );
     const remainingTotal = goalTotal !== null ? Math.max(0, Math.round((goalTotal - totalSpent) * 100) / 100) : null;
     if (remainingTotal !== null && remainingTotal <= 0) {
-      return { mode: oneClick ? 'one_click' : 'approval', ceiling: 0, reason: 'goal lifetime budget exhausted', moves: [] };
+      await this.pauseGoalCampaigns(userId, goalId, 'goal_lifetime_budget_exhausted').catch((error) =>
+        logger.warn({ goalId, err: error instanceof Error ? error.message : error }, 'failed to auto-pause exhausted goal')
+      );
+      return { mode: oneClick ? 'one_click' : 'approval', ceiling: 0, reason: 'goal lifetime budget exhausted — active campaigns paused', moves: [] };
     }
     const ceilings = [goalDaily, remainingTotal, oneClick ? grantTotal : null].filter(
       (n): n is number => typeof n === 'number' && n > 0
@@ -1157,6 +1170,38 @@ export class AnalyticsService {
         );
       }
     }
+    // 5-minute deterministic Goal Spend Guard: runs for ALL active goals (decoupled from 6h-72h review cadence).
+    const activeGoals = await pool.query<{ goal_id: string; user_id: string; budget: unknown }>(
+      `SELECT DISTINCT c.goal_id::text AS goal_id, c.user_id, g.budget
+       FROM analytics_campaigns c
+       JOIN goals g ON g.id = c.goal_id AND g.user_id = c.user_id
+       LEFT JOIN execution_state e ON e.user_id = c.user_id
+       WHERE c.workspace_id = $1 AND c.goal_id IS NOT NULL AND g.status = 'active'
+         AND COALESCE(e.state, 'running') = 'running'`,
+      [this.workspaceId]
+    );
+    for (const g of activeGoals.rows) {
+      const rawBudget = g.budget as { total?: number } | null | undefined;
+      const goalTotal = typeof rawBudget?.total === 'number' && rawBudget.total > 0 ? rawBudget.total : null;
+      if (goalTotal === null) continue;
+      const goalCampaigns = (await this.listCampaigns(g.user_id)).filter((c) => c.goalId === g.goal_id);
+      let totalSpent = 0;
+      for (const c of goalCampaigns) {
+        const delivery = this.options.delivery
+          ? await this.options.delivery
+              .resolve({ workspaceId: this.workspaceId, userId: g.user_id, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
+              .catch(() => null)
+          : null;
+        const m = delivery?.nativeMetrics ?? metricTotalsOf(await this.latestCompletedSummary(g.user_id, c.probaCampaignId));
+        if (typeof m?.spend === 'number' && Number.isFinite(m.spend)) totalSpent += m.spend;
+      }
+      if (totalSpent >= goalTotal) {
+        await this.pauseGoalCampaigns(g.user_id, g.goal_id, 'goal_lifetime_budget_exhausted').catch((error) =>
+          logger.warn({ goalId: g.goal_id, err: error instanceof Error ? error.message : error }, 'scheduled goal spend guard pause failed')
+        );
+      }
+    }
+
     // After the metrics sync: optimise each goal with more than one cell, or a staged plan, once per tick.
     const goals = new Map<string, string>();
     for (const row of due.rows) {
@@ -1662,14 +1707,18 @@ export class AnalyticsService {
   /**
    * Manual override: pause every platform campaign belonging to one Proba goal owned by `userId`.
    */
-  async pauseGoalCampaigns(userId: string, goalId: string): Promise<{ paused: number; failed: number }> {
+  async pauseGoalCampaigns(
+    userId: string,
+    goalId: string,
+    reason: 'emergency_stop' | 'manual_goal_pause' | 'manual_platform_pause' | 'goal_lifetime_budget_exhausted' = 'manual_goal_pause'
+  ): Promise<{ paused: number; failed: number }> {
     const campaigns = (
       await pool.query(
         `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3 AND provider_campaign_id IS NOT NULL`,
         [this.workspaceId, userId, goalId]
       )
     ).rows.map(campaignRow);
-    const res = await this.pauseCampaignList(userId, campaigns, 'manual_goal_pause');
+    const res = await this.pauseCampaignList(userId, campaigns, reason);
     if (res.paused > 0) {
       await pool.query(`UPDATE goals SET status = 'paused', updated_at = now() WHERE id = $1 AND user_id = $2 AND status = 'active'`, [
         goalId,
@@ -1900,7 +1949,7 @@ export class AnalyticsService {
   private async pauseCampaignList(
     userId: string,
     campaigns: AnalyticsCampaign[],
-    reasonTag: 'emergency_stop' | 'manual_goal_pause' | 'manual_platform_pause'
+    reasonTag: 'emergency_stop' | 'manual_goal_pause' | 'manual_platform_pause' | 'goal_lifetime_budget_exhausted'
   ): Promise<{ paused: number; failed: number }> {
     const pauseFn = this.options.delivery?.pauseCampaign?.bind(this.options.delivery);
     if (!pauseFn) return { paused: 0, failed: 0 };
