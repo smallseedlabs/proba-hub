@@ -97,8 +97,11 @@ export async function createRuntimeBrain(options: CreateBrainOptions = {}): Prom
         `SELECT budget FROM goals WHERE id = $1 AND user_id = $2`,
         [goalId, userId]
       );
-      const normalized = normalizeCreateBudget(rows[0]?.budget ?? null);
-      return normalized ? spendCapsFromGoalBudget(normalized) : null;
+      const raw = rows[0]?.budget ?? null;
+      const normalized = normalizeCreateBudget(raw);
+      return normalized
+        ? spendCapsFromGoalBudget(normalized, { totalOnly: typeof raw?.total === 'number' && raw.total > 0 })
+        : null;
     },
     onCampaignCreated: async ({ workspaceId, userId, goalId, threadId, outcome }) => {
       const probaCampaignId = typeof outcome.probaCampaignId === 'string' ? outcome.probaCampaignId : undefined;

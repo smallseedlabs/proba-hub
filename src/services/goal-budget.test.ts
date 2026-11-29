@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cellLifetimesFit, derivedDaily, normalizeCreateBudget } from './goal-budget.js';
+import { cellLifetimesFit, derivedDaily, normalizeCreateBudget, spendCapsFromGoalBudget } from './goal-budget.js';
 
 describe('operator budget is the goal lifetime total', () => {
   it('treats budget.total as the lifetime and derives the daily cap', () => {
@@ -21,5 +21,14 @@ describe('operator budget is the goal lifetime total', () => {
     expect(cellLifetimesFit([{ dailyBudget: 0.71 }, { dailyBudget: 0.71 }], 7, 10)).toBe(true);
     expect(cellLifetimesFit([{ dailyBudget: 5 }, { dailyBudget: 5 }], 7, 10)).toBe(false);
     expect(derivedDaily(10, 2)).toBe(5);
+  });
+
+  it('totalOnly goals do not pin dailyCap to total/7 so the brain can compress durationDays', () => {
+    const b = normalizeCreateBudget({ total: 25, currency: 'GBP' })!;
+    expect(spendCapsFromGoalBudget(b, { totalOnly: true })).toEqual({
+      lifetimeCap: 25,
+      dailyCap: 25,
+      currency: 'GBP',
+    });
   });
 });
