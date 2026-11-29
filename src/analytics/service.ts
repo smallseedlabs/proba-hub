@@ -927,7 +927,9 @@ export class AnalyticsService {
     ).rows;
     const oneClick = grants.some((g) => g.status === 'used');
     const grantTotal = grants.reduce((s, g) => s + (parseOneClickBinding(g.binding)?.dailyBudget ?? 0), 0);
-    const goalDaily = typeof goal.budget?.daily === 'number' && goal.budget.daily > 0 ? goal.budget.daily : null;
+    const rawBudget = goal.budget as { daily?: number; total?: number; currency?: string } | null | undefined;
+    const goalTotal = typeof rawBudget?.total === 'number' && rawBudget.total > 0 ? rawBudget.total : null;
+    const goalDaily = goalTotal ?? (typeof rawBudget?.daily === 'number' && rawBudget.daily > 0 ? rawBudget.daily : null);
     const ceilings = [goalDaily, oneClick ? grantTotal : null].filter((n): n is number => typeof n === 'number' && n > 0);
     if (ceilings.length === 0) return { mode: oneClick ? 'one_click' : 'approval', ceiling: null, reason: 'no goal daily cap; nothing moves without one', moves: [] };
     const ceiling = Math.min(...ceilings);
