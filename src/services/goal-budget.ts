@@ -43,6 +43,13 @@ export function cellLifetimesFit(
   return money(sum) <= money(total) + 1e-9;
 }
 
-export function spendCapsFromGoalBudget(budget: GoalBudget): { lifetimeCap: number; dailyCap: number; currency: string } {
-  return { lifetimeCap: budget.total, dailyCap: budget.daily, currency: budget.currency };
+export function spendCapsFromGoalBudget(
+  budget: GoalBudget,
+  options?: { totalOnly?: boolean }
+): { lifetimeCap: number; dailyCap: number; currency: string } {
+  return {
+    lifetimeCap: budget.total,
+    dailyCap: options?.totalOnly ? budget.total : budget.daily,
+    currency: budget.currency,
+  };
 }
