@@ -43,7 +43,38 @@ export interface DraftPlan {
   /** Which examples / research / metrics drove each decision (gateway-validated refs); shown on the card. */
   evidence?: Array<{ decision: string; source: 'example' | 'research' | 'metrics'; ref: string; note?: string }>;
   confidence?: 'low' | 'medium' | 'high';
+  minimums?: Array<{
+    platform: 'reddit' | 'meta';
+    minDailyBudget?: number;
+    currency?: string;
+    sourceCurrency?: string;
+    source: 'platform_api' | 'research' | 'unavailable';
+    field?: string;
+    asOf?: string;
+    note?: string;
+  }>;
   reasons: Record<string, string>;
+}
+
+function minimumsFrom(raw: unknown): DraftPlan['minimums'] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: NonNullable<DraftPlan['minimums']> = [];
+  for (const m of raw.slice(0, 4)) {
+    if (!isRecord(m)) continue;
+    if (m.platform !== 'meta' && m.platform !== 'reddit') continue;
+    if (m.source !== 'platform_api' && m.source !== 'research' && m.source !== 'unavailable') continue;
+    out.push({
+      platform: m.platform,
+      source: m.source,
+      ...(typeof m.minDailyBudget === 'number' && Number.isFinite(m.minDailyBudget) ? { minDailyBudget: m.minDailyBudget } : {}),
+      ...(typeof m.currency === 'string' ? { currency: m.currency.slice(0, 8) } : {}),
+      ...(typeof m.sourceCurrency === 'string' ? { sourceCurrency: m.sourceCurrency.slice(0, 8) } : {}),
+      ...(typeof m.field === 'string' ? { field: m.field.slice(0, 80) } : {}),
+      ...(typeof m.asOf === 'string' ? { asOf: m.asOf.slice(0, 40) } : {}),
+      ...(typeof m.note === 'string' ? { note: m.note.slice(0, 300) } : {}),
+    });
+  }
+  return out.length ? out : undefined;
 }
 
 function planFrom(raw: unknown): DraftPlan | undefined {
@@ -52,10 +83,11 @@ function planFrom(raw: unknown): DraftPlan | undefined {
   const platform: DraftPlan['platform'] =
     typeof raw.platform === 'string' && raw.platform.trim().toLowerCase() === 'meta' ? 'meta' : 'reddit';
   const reasons: Record<string, string> = {};
-  if (isRecord(raw.reasons)) for (const [k, v] of Object.entries(raw.reasons).slice(0, 12)) if (typeof v === 'string') reasons[k.slice(0, 40)] = v.slice(0, 300);
+  if (isRecord(raw.reasons)) for (const [k, v] of Object.entries(raw.reasons).slice(0, 12)) if (typeof v === 'string') reasons[k.slice(0, 40)] = v.slice(0, 600);
   const target = typeof raw.successTarget === 'number' && Number.isFinite(raw.successTarget) && raw.successTarget > 0 ? raw.successTarget : undefined;
   const days = typeof raw.durationDays === 'number' && Number.isInteger(raw.durationDays) && raw.durationDays >= 1 && raw.durationDays <= 90 ? raw.durationDays : undefined;
   const daily = typeof raw.dailyBudget === 'number' && Number.isFinite(raw.dailyBudget) && raw.dailyBudget > 0 ? raw.dailyBudget : undefined;
+  const mins = minimumsFrom(raw.minimums);
   return {
     platform,
     successMetric: raw.successMetric as DraftPlan['successMetric'],
@@ -65,6 +97,7 @@ function planFrom(raw: unknown): DraftPlan | undefined {
     ...(cellsFrom(raw.cells) ? { cells: cellsFrom(raw.cells) } : {}),
     ...(evidenceFrom(raw.evidence) ? { evidence: evidenceFrom(raw.evidence) } : {}),
     ...(raw.confidence === 'low' || raw.confidence === 'medium' || raw.confidence === 'high' ? { confidence: raw.confidence } : {}),
+    ...(mins ? { minimums: mins } : {}),
     reasons,
   };
 }
