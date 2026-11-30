@@ -52,4 +52,61 @@ describe('MetaConnectionAdapter', () => {
       { id: 'act_123', name: 'SmallSeed Meta', currency: 'USD', businessId: 'biz_1', businessName: 'SmallSeed' },
     ]);
   });
+
+  it('preserves account_status, disable_reason, and billingReady on ad accounts', async () => {
+    const fetchImpl = vi.fn(async (url: string) => {
+      expect(url).toContain('account_status');
+      expect(url).toContain('disable_reason');
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'act_active', name: 'Active', currency: 'USD', account_status: 1, disable_reason: 0 },
+            { id: 'act_grace', name: 'Grace', currency: 'USD', account_status: 9, disable_reason: 0 },
+            { id: 'act_unsettled', name: 'Unsettled', currency: 'USD', account_status: 3, disable_reason: 3 },
+            { id: 'act_disabled', name: 'Disabled', currency: 'USD', account_status: 2, disable_reason: 1 },
+          ],
+        }),
+        { status: 200 }
+      );
+    });
+
+    const adapter = new MetaConnectionAdapter({
+      clientId: 'app_1',
+      clientSecret: 'sec_1',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    const accounts = await adapter.listAccounts('tok_1');
+    expect(accounts).toEqual([
+      { id: 'act_active', name: 'Active', currency: 'USD', account_status: 1, disable_reason: 0, billingReady: true },
+      { id: 'act_grace', name: 'Grace', currency: 'USD', account_status: 9, disable_reason: 0, billingReady: true },
+      { id: 'act_unsettled', name: 'Unsettled', currency: 'USD', account_status: 3, disable_reason: 3, billingReady: false },
+      { id: 'act_disabled', name: 'Disabled', currency: 'USD', account_status: 2, disable_reason: 1, billingReady: false },
+    ]);
+  });
+
+  it('lists Meta pixels for an ad account', async () => {
+    const fetchImpl = vi.fn(async (url: string) => {
+      expect(url).toContain('/act_123/adspixels?fields=id,name');
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'px_1', name: 'Main Web Pixel' },
+            { id: 'px_2' },
+          ],
+        }),
+        { status: 200 }
+      );
+    });
+
+    const adapter = new MetaConnectionAdapter({
+      clientId: 'app_1',
+      clientSecret: 'sec_1',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    const pixels = await adapter.listPixels('tok_1', '123');
+    expect(pixels).toEqual([
+      { id: 'px_1', name: 'Main Web Pixel' },
+      { id: 'px_2', name: 'px_2' },
+    ]);
+  });
 });

@@ -171,7 +171,7 @@ export function planLaunchProps(input: {
     ...(goalTotal !== undefined ? { goalTotalBudget: goalTotal } : {}),
     cappedBelowGoal: goalDaily !== undefined && dailyTotal < money(goalDaily),
     runDays,
-    lifetimeBudget: goalTotal !== undefined ? money(goalTotal) : lifetime,
+    lifetimeBudget: lifetime,
     endDate: defaultEndDate(now, runDays),
     platform: cells[0]!.platform,
     landingPageUrl,
@@ -253,8 +253,11 @@ export function checkPlanBinding(
   if (!input.operatorUrl || canonicalUrl(binding.landingPageUrl) !== canonicalUrl(input.operatorUrl)) return { ok: false, reason: 'landing_url_mismatch' };
   if (input.goalCurrency && binding.currency !== input.goalCurrency.toUpperCase()) return { ok: false, reason: 'currency_mismatch' };
   const total = binding.cells.reduce((s, c) => s + c.dailyBudget, 0);
-  if (typeof input.goalDaily === 'number' && input.goalDaily > 0 && money(total) > money(input.goalDaily)) return { ok: false, reason: 'total_daily_over_goal' };
   const life = binding.cells.reduce((s, c) => s + c.lifetimeBudget, 0);
-  if (typeof input.goalTotal === 'number' && input.goalTotal > 0 && money(life) > money(input.goalTotal)) return { ok: false, reason: 'total_lifetime_over_goal' };
+  const hasGoalTotal = typeof input.goalTotal === 'number' && input.goalTotal > 0;
+  if (!hasGoalTotal && typeof input.goalDaily === 'number' && input.goalDaily > 0 && money(total) > money(input.goalDaily)) {
+    return { ok: false, reason: 'total_daily_over_goal' };
+  }
+  if (hasGoalTotal && money(life) > money(input.goalTotal!)) return { ok: false, reason: 'total_lifetime_over_goal' };
   return { ok: true };
 }

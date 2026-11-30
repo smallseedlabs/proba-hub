@@ -19,9 +19,11 @@ import type { CommandEnvelope } from '@smallseedlabs/proba-protocol';
 import { AnalyticsService, type AnalyticsServiceOptions } from './analytics/service.js';
 import { HubCampaignDeliveryResolver } from './analytics/delivery.js';
 import { startAnalyticsScheduler, stopAnalyticsScheduler } from './analytics/scheduler.js';
+import { startEventGatekeeper, stopEventGatekeeper } from './analytics/event-gatekeeper.js';
 import { assertAnalyticsProductionGuards } from './analytics/production-guards.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { assetRoutes, internalAssetRoutes } from './routes/assets.js';
+import { billingRoutes } from './routes/billing.js';
 import { brokerRoutes, connectionRoutes } from './routes/connections.js';
 import { createConnectionsRuntime, type ConnectionsRuntime } from './connections/runtime.js';
 import { getAudit } from './audit/service.js';
@@ -175,6 +177,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   await fastify.register(analyticsRoutes, { prefix: '/v1', service: analytics, workspaceId: config.audit.workspaceId });
   await fastify.register(assetRoutes, { prefix: '/v1', workspaceId: config.audit.workspaceId });
+  await fastify.register(billingRoutes, { prefix: '/v1', workspaceId: config.audit.workspaceId });
   await fastify.register(internalAssetRoutes, { prefix: '/v1/internal' });
 
   await fastify.register(connectionRoutes, { prefix: '/v1', service: connections?.service ?? null });
@@ -224,12 +227,41 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     // read-only; proposals they create still need an explicit owner approval.
     if (analytics && config.analytics.scheduleEnabled) {
       startAnalyticsScheduler(analytics, config.analytics.tickMs);
+      if (config.redis.url) {
+        await startEventGatekeeper({
+          onWake: async (decision, event) => {
+            if (!decision.goalId || !decision.userId) return;
+            if (decision.signalKind === 'handle_execution_feedback') {
+              const details = event.details ?? {};
+              await processor.handleExecutionFeedback({
+                userId: decision.userId,
+                threadId: decision.threadId,
+                goalId: decision.goalId,
+                grantId: typeof details.grantId === 'string' ? details.grantId : undefined,
+                platform: typeof details.platform === 'string' ? details.platform : 'unknown',
+                errorMessage: event.errorMessage ?? String(details.reason ?? 'provider_refused'),
+                errorDetails: details,
+                currency: typeof details.currency === 'string' ? details.currency : undefined,
+              });
+            } else {
+              await processor.wakeAutonomousSignal({
+                userId: decision.userId,
+                threadId: decision.threadId,
+                goalId: decision.goalId,
+                reason: decision.reason,
+                reasons: decision.reasons,
+              });
+            }
+          },
+        });
+      }
     }
     fastify.addHook('onClose', async () => {
       await stopOutboxRelay();
       await stopAuditRelay();
       stopAskExpiryJob();
       stopAnalyticsScheduler();
+      await stopEventGatekeeper();
     });
   }
 

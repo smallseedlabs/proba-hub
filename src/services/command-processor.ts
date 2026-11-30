@@ -1,9 +1,10 @@
 import { normalizeCreateBudget } from './goal-budget.js';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { transaction } from '../db/client.js';
+import { pool, transaction } from '../db/client.js';
 import { logger } from '../logger.js';
 import { DEFAULT_WORKSPACE_ID } from '../config.js';
+import { emitEpisodeSummaryAudit, type EpisodeSummaryInput } from '../analytics/service.js';
 import { reservePendingGoal } from './internal-reads.js';
 import { brainFailureEventExtra, brainFailureMessage, isTerminalBrainFailure } from './brain-failure.js';
 
@@ -270,7 +271,19 @@ export interface CommandProcessorOptions {
   onOneClickActivate?: (input: OneClickActivation) => Promise<{ ok: boolean; reason?: string }>;
   /** Clock for grants and launch cards (tests). */
   now?: () => Date;
+  /** Optional memory-api base URL override (defaults to config.memoryApi.url). */
+  memoryApiUrl?: string;
+  /** Optional hook to emit episode summaries after autonomous Brain wakes. */
+  onEpisodeSummary?: (input: EpisodeSummaryInput) => Promise<void>;
 }
+
+import {
+  extractPlatformMinimum,
+  persistPlatformMinimumToMemory,
+  type ExtractedPlatformMinimum,
+} from './execution-feedback.js';
+
+export { extractPlatformMinimum, persistPlatformMinimumToMemory, type ExtractedPlatformMinimum };
 
 /** Server-verified extras for one command: set only by the route after it consumed the click's approval token. */
 export interface ProcessCommandOptions {
@@ -292,6 +305,8 @@ export class CommandProcessor {
   private readonly onEmergencyStop?: (userId: string) => Promise<unknown>;
   private readonly onOneClickActivate?: CommandProcessorOptions['onOneClickActivate'];
   private readonly now: () => Date;
+  private readonly memoryApiUrl?: string;
+  private readonly onEpisodeSummary?: (input: EpisodeSummaryInput) => Promise<void>;
   /** Last packet attached to a brain step in this process (for tests / step linkage). */
   lastAttachedPacket: ContextPacket | null = null;
   lastAttachedStep: { stepId: string; stepType: string; packetId: string; packetHash: string } | null =
@@ -304,6 +319,8 @@ export class CommandProcessor {
     this.onEmergencyStop = options.onEmergencyStop;
     this.onOneClickActivate = options.onOneClickActivate;
     this.now = options.now ?? (() => new Date());
+    this.memoryApiUrl = options.memoryApiUrl;
+    this.onEpisodeSummary = options.onEpisodeSummary;
     if (options.contextClient === undefined) {
       this.bridge = null;
     } else {
@@ -1712,10 +1729,10 @@ export class CommandProcessor {
     try {
       const toAnswer = await transaction(async (client) =>
         (
-          await client.query<{ id: string; create_ask_id: string; binding: unknown }>(
+          await client.query<{ id: string; goal_id: string | null; create_ask_id: string; binding: unknown }>(
             `UPDATE launch_grants SET auto_answered_at = $3
              WHERE thread_id = $1 AND user_id = $2 AND status = 'claimed' AND auto_answered_at IS NULL
-             RETURNING id, create_ask_id, binding`,
+             RETURNING id, goal_id, create_ask_id, binding`,
             [threadId, userId, this.now().toISOString()]
           )
         ).rows
@@ -1732,7 +1749,7 @@ export class CommandProcessor {
           },
           { bestEffort: true }
         );
-        await this.processCommand(userId, {
+        const answerResult = await this.processCommand(userId, {
           kind: 'command',
           type: 'answer_ask',
           clientMsgId: randomUUID(),
@@ -1740,6 +1757,27 @@ export class CommandProcessor {
           sentAt: this.now().toISOString(),
           payload: { askId: g.create_ask_id, choice: 'approve' },
         } as CommandEnvelope);
+        const refusedEvent = answerResult.events.find((ev) => {
+          if (ev.type !== 'error') return false;
+          const p = (ev.payload ?? {}) as Record<string, unknown>;
+          const code = String(p.errorCode ?? p.code ?? '').toLowerCase();
+          const msg = String(p.message ?? '').toLowerCase();
+          return code === 'provider_refused' || msg.includes('provider_refused');
+        });
+        if (refusedEvent && g.goal_id) {
+          const binding = parseOneClickBinding(g.binding);
+          const p = (refusedEvent.payload ?? {}) as Record<string, unknown>;
+          await this.handleExecutionFeedback({
+            userId,
+            threadId,
+            goalId: g.goal_id,
+            grantId: g.id,
+            platform: binding?.platform ?? 'unknown',
+            errorMessage: String(p.message ?? 'provider_refused'),
+            errorDetails: p,
+            currency: binding?.currency,
+          });
+        }
         return; // that answer's own follow-up activates
       }
       const answered = (
@@ -1814,9 +1852,213 @@ export class CommandProcessor {
             );
           }
         });
+        if (!outcome.ok && g.goal_id && outcome.reason?.toLowerCase().includes('provider_refused')) {
+          await this.handleExecutionFeedback({
+            userId,
+            threadId,
+            goalId: g.goal_id,
+            grantId: g.id,
+            platform: binding?.platform ?? 'unknown',
+            errorMessage: outcome.reason,
+            currency: binding?.currency,
+          });
+        }
       }
     } catch (error) {
       logger.error({ error, userId, threadId }, 'one-click follow-up failed');
+    }
+  }
+
+  /**
+   * Handle an execution refusal (`provider_refused` on `ads.create_campaign`):
+   * 1. Extract numeric minimum from refusal message/details and persist to memory-api (best-effort).
+   * 2. Release that cell's grant.
+   * 3. Invoke Brain (`handle_execution_feedback`) with the compact remaining `goalTotal` envelope.
+   * 4. Emit compact Episode Summary (`<= 400` chars).
+   */
+  async handleExecutionFeedback(input: {
+    userId: string;
+    threadId?: string;
+    goalId: string;
+    grantId?: string;
+    platform: string;
+    errorMessage: string;
+    errorDetails?: Record<string, unknown>;
+    currency?: string;
+  }): Promise<{ remainingGoalTotal: number | null; minRequired: number | null }> {
+    const extracted = extractPlatformMinimum(input.errorMessage, input.errorDetails);
+    const budgetInfo = await this.computeRemainingGoalBudget(input.userId, input.goalId);
+    const currency = extracted?.currency ?? input.currency ?? budgetInfo.currency ?? 'USD';
+
+    if (extracted) {
+      await persistPlatformMinimumToMemory(
+        {
+          platform: input.platform,
+          minDailyBudget: extracted.minDailyBudget,
+          currency,
+          reason: input.errorMessage.slice(0, 200),
+        },
+        { memoryApiUrl: this.memoryApiUrl }
+      );
+    }
+
+    if (input.grantId) {
+      await pool
+        .query(
+          `UPDATE launch_grants SET status = 'failed', failure_reason = $2
+           WHERE id = $1 AND user_id = $3 AND status IN ('pending', 'deferred', 'claimed', 'activating')`,
+          [input.grantId, `provider_refused:${input.errorMessage.slice(0, 120)}`, input.userId]
+        )
+        .catch((err) => logger.warn({ err, grantId: input.grantId }, 'failed to release cell grant'));
+    }
+
+    const threadId = input.threadId ?? budgetInfo.threadId;
+    let outcome: 'success' | 'failure' = 'success';
+    if (threadId) {
+      const minClause = extracted ? ` Platform minimum: ${currency} ${extracted.minDailyBudget}/day.` : '';
+      const remClause =
+        budgetInfo.remainingGoalTotal !== null
+          ? ` Remaining goalTotal envelope: ${currency} ${budgetInfo.remainingGoalTotal}.`
+          : '';
+      const text =
+        `Execution feedback (handle_execution_feedback): ads.create_campaign on ${input.platform} failed with provider_refused.` +
+        `${minClause}${remClause} Retry compressed within the platform minimum or reallocate unspent budget to Meta.`;
+      try {
+        await this.processCommand(input.userId, {
+          kind: 'command',
+          type: 'send_message',
+          clientMsgId: randomUUID(),
+          threadId,
+          sentAt: this.now().toISOString(),
+          payload: {
+            text,
+            executionFeedback: {
+              kind: 'handle_execution_feedback',
+              goalId: input.goalId,
+              platform: input.platform,
+              errorCode: 'provider_refused',
+              minRequired: extracted?.minDailyBudget ?? null,
+              remainingGoalTotal: budgetInfo.remainingGoalTotal,
+              currency,
+            },
+          },
+        } as CommandEnvelope);
+      } catch (err) {
+        outcome = 'failure';
+        logger.warn({ err, goalId: input.goalId }, 'handle_execution_feedback brain wake failed');
+      }
+    } else {
+      outcome = 'failure';
+    }
+
+    await this.emitWakeEpisodeSummary({
+      userId: input.userId,
+      goalId: input.goalId,
+      threadId,
+      wakeKind: 'handle_execution_feedback',
+      reason: 'provider_refused',
+      platform: input.platform,
+      remainingGoalTotal: budgetInfo.remainingGoalTotal,
+      currency,
+      outcome,
+      actionTaken: extracted ? `min=${currency}${extracted.minDailyBudget}` : 'reallocate',
+    });
+
+    return { remainingGoalTotal: budgetInfo.remainingGoalTotal, minRequired: extracted?.minDailyBudget ?? null };
+  }
+
+  /**
+   * Wake the Brain on a gatekeeper `autonomous_signal` and emit a compact Episode Summary.
+   */
+  async wakeAutonomousSignal(input: {
+    userId: string;
+    threadId?: string;
+    goalId: string;
+    reason: string;
+    reasons?: string[];
+  }): Promise<void> {
+    const budgetInfo = await this.computeRemainingGoalBudget(input.userId, input.goalId);
+    const threadId = input.threadId ?? budgetInfo.threadId;
+    let outcome: 'success' | 'failure' = 'success';
+    if (threadId) {
+      const remClause =
+        budgetInfo.remainingGoalTotal !== null
+          ? ` Remaining goalTotal: ${budgetInfo.currency ?? 'USD'} ${budgetInfo.remainingGoalTotal}.`
+          : '';
+      const text = `Autonomous signal (${input.reason}): review goal performance and adjust if needed.${remClause}`;
+      try {
+        await this.processCommand(input.userId, {
+          kind: 'command',
+          type: 'send_message',
+          clientMsgId: randomUUID(),
+          threadId,
+          sentAt: this.now().toISOString(),
+          payload: {
+            text,
+            autonomousSignal: {
+              kind: 'autonomous_signal',
+              goalId: input.goalId,
+              reason: input.reason,
+              reasons: input.reasons ?? [input.reason],
+              remainingGoalTotal: budgetInfo.remainingGoalTotal,
+              currency: budgetInfo.currency,
+            },
+          },
+        } as CommandEnvelope);
+      } catch (err) {
+        outcome = 'failure';
+        logger.warn({ err, goalId: input.goalId, reason: input.reason }, 'autonomous_signal brain wake failed');
+      }
+    } else {
+      outcome = 'failure';
+    }
+
+    await this.emitWakeEpisodeSummary({
+      userId: input.userId,
+      goalId: input.goalId,
+      threadId,
+      wakeKind: 'autonomous_signal',
+      reason: input.reason,
+      remainingGoalTotal: budgetInfo.remainingGoalTotal,
+      currency: budgetInfo.currency,
+      outcome,
+    });
+  }
+
+  private async computeRemainingGoalBudget(
+    userId: string,
+    goalId: string
+  ): Promise<{ threadId?: string; remainingGoalTotal: number | null; currency?: string }> {
+    try {
+      const res = await pool.query<{
+        thread_id: string | null;
+        budget: { total?: number; currency?: string } | null;
+        metrics: { spend?: number } | null;
+      }>(`SELECT thread_id, budget, metrics FROM goals WHERE id = $1 AND user_id = $2 LIMIT 1`, [goalId, userId]);
+      const row = res.rows[0];
+      if (!row) return { remainingGoalTotal: null };
+      const total = typeof row.budget?.total === 'number' && row.budget.total > 0 ? row.budget.total : null;
+      const spend = typeof row.metrics?.spend === 'number' && Number.isFinite(row.metrics.spend) ? row.metrics.spend : 0;
+      const remainingGoalTotal = total !== null ? Math.max(0, Math.round((total - spend) * 100) / 100) : null;
+      return {
+        ...(row.thread_id ? { threadId: row.thread_id } : {}),
+        remainingGoalTotal,
+        ...(typeof row.budget?.currency === 'string' ? { currency: row.budget.currency } : {}),
+      };
+    } catch {
+      return { remainingGoalTotal: null };
+    }
+  }
+
+  private async emitWakeEpisodeSummary(input: EpisodeSummaryInput): Promise<void> {
+    try {
+      if (this.onEpisodeSummary) {
+        await this.onEpisodeSummary(input);
+      } else {
+        await emitEpisodeSummaryAudit(getAudit(), DEFAULT_WORKSPACE_ID, input);
+      }
+    } catch (err) {
+      logger.warn({ err, goalId: input.goalId }, 'failed to emit episode summary');
     }
   }
 

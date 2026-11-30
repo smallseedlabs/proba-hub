@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { pool, transaction } from '../db/client.js';
-import { config, DEFAULT_WORKSPACE_ID } from '../config.js';
+import { config, DEFAULT_WORKSPACE_ID, isMultiTenantEnabled, workspaceIdForUser } from '../config.js';
 import { logger } from '../logger.js';
 import type { User } from '../types.js';
 import { FirebaseTokenError, type FirebaseTokenVerifier } from '../auth/firebase.js';
@@ -89,6 +89,12 @@ export interface AuthRoutesOptions {
  */
 export const DEFAULT_WORKSPACE: Workspace = { id: DEFAULT_WORKSPACE_ID, name: 'Seedbed' };
 export const DEFAULT_WORKSPACES: Workspace[] = [DEFAULT_WORKSPACE];
+
+export function workspacesForUser(user: Pick<User, 'id' | 'name'>): Workspace[] {
+  if (!isMultiTenantEnabled()) return DEFAULT_WORKSPACES;
+  const trimmed = (user.name || '').trim();
+  return [{ id: workspaceIdForUser(user.id), name: trimmed ? `${trimmed}'s Workspace` : 'My Workspace' }];
+}
 
 function parseEmailSet(raw: string | undefined): Set<string> {
   return new Set(
@@ -208,7 +214,7 @@ export async function authRoutes(fastify: FastifyInstance, opts: AuthRoutesOptio
         const body: SessionResponse = {
           token: session.token,
           user: toPublicUser(user),
-          workspaces: DEFAULT_WORKSPACES,
+          workspaces: workspacesForUser(user),
           expiresAt: session.expiresAt.toISOString(),
         };
         return reply.send(body);
@@ -279,7 +285,7 @@ export async function authRoutes(fastify: FastifyInstance, opts: AuthRoutesOptio
   });
 
   fastify.get('/auth/me', { onRequest: [fastify.authenticate] }, async (request, reply) => {
-    return reply.send({ user: toPublicUser(request.user!), workspaces: DEFAULT_WORKSPACES });
+    return reply.send({ user: toPublicUser(request.user!), workspaces: workspacesForUser(request.user!) });
   });
 }
 

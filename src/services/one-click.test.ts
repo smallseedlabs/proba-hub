@@ -82,6 +82,24 @@ describe('multi-platform one-click binding', () => {
     expect(parseOneClickPlanBinding({ ...b, cells: [b.cells[0], b.cells[0]] })).toBeNull();
     expect(checkPlanBinding(parseOneClickPlanBinding(b)!, { ...ctx, goalDaily: 8 })).toEqual({ ok: false, reason: 'total_daily_over_goal' });
   });
+  it('allows compressed total-budget plans where dailyBudget > derived 7-day daily as long as lifetime <= goalTotal', () => {
+    const planCompressed = { platform: 'meta' as const, successMetric: 'clicks' as const, reasons: {}, dailyBudget: 3.8, durationDays: 2 };
+    const binding = parseOneClickPlanBinding({
+      cells: [{ platform: 'meta', dailyBudget: 3.8, lifetimeBudget: 7.6 }],
+      currency: 'GBP',
+      landingPageUrl: 'https://x.test/r',
+      activate: true,
+    })!;
+    expect(
+      checkPlanBinding(binding, {
+        plan: planCompressed,
+        operatorUrl: 'https://x.test/r',
+        goalCurrency: 'GBP',
+        goalDaily: 1.42,
+        goalTotal: 10,
+      })
+    ).toEqual({ ok: true });
+  });
   it('the single-cell form still works and maps to one cell', () => {
     const one = parseOneClickPlanBinding({ dailyBudget: 5, lifetimeBudget: 35, currency: 'GBP', landingPageUrl: 'https://x.test/r', platform: 'meta', activate: true })!;
     expect(one.cells).toEqual([{ platform: 'meta', dailyBudget: 5, lifetimeBudget: 35 }]);
@@ -89,5 +107,22 @@ describe('multi-platform one-click binding', () => {
   it('plan card launch props list every cell with its lifetime and the total', () => {
     const p = planLaunchProps({ plan: plan2, goalBudget: { daily: 10, currency: 'GBP' }, landingPageUrl: 'https://x.test/r', now: new Date('2026-11-28T12:00:00Z') })!;
     expect(p).toMatchObject({ dailyBudget: 10, lifetimeBudget: 70, cappedBelowGoal: false, cells: [{ platform: 'meta', dailyBudget: 5, lifetimeBudget: 35 }, { platform: 'reddit', dailyBudget: 5, lifetimeBudget: 35 }] });
+  });
+  it('sets lifetimeBudget to the sum of cell lifetimes rather than goalTotalBudget', () => {
+    const planSplit = {
+      platform: 'meta' as const,
+      successMetric: 'clicks' as const,
+      reasons: {},
+      dailyBudget: 7.6,
+      durationDays: 1,
+      cells: [{ platform: 'meta' as const, dailyBudget: 3.8 }, { platform: 'reddit' as const, dailyBudget: 3.8 }],
+    };
+    const p = planLaunchProps({ plan: planSplit, goalBudget: { total: 10, daily: 10, currency: 'GBP' }, landingPageUrl: 'https://x.test/r', now: new Date('2026-11-28T12:00:00Z') })!;
+    expect(p.lifetimeBudget).toBe(7.6);
+    expect(p.goalTotalBudget).toBe(10);
+    expect(p.cells).toEqual([
+      { platform: 'meta', dailyBudget: 3.8, lifetimeBudget: 3.8 },
+      { platform: 'reddit', dailyBudget: 3.8, lifetimeBudget: 3.8 },
+    ]);
   });
 });

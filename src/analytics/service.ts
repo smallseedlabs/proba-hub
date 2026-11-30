@@ -16,7 +16,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_REBALANCE, cellScore, hasMinData, planRebalance, type GoalMetric, type RebalanceCell, type RebalanceConfig, type RebalanceMove } from './rebalance.js';
-import { LAUNCH_GRANT_TTL_MS, parseOneClickBinding } from '../services/one-click.js';
+import { ADS_DEFAULT_RUN_DAYS, LAUNCH_GRANT_TTL_MS, parseOneClickBinding } from '../services/one-click.js';
 import type { PoolClient } from 'pg';
 import { pool, transaction } from '../db/client.js';
 import type { HubAudit } from '../audit/service.js';
@@ -476,7 +476,7 @@ export class AnalyticsService {
   async runReview(
     userId: string,
     probaCampaignId: string,
-    opts: { trigger: 'schedule' | 'manual'; intent?: ReviewIntent; dailyBudget?: number; rebalanceCeiling?: number }
+    opts: { trigger: 'schedule' | 'manual'; intent?: ReviewIntent; dailyBudget?: number; lifetimeBudget?: number; rebalanceCeiling?: number }
   ): Promise<AnalyticsReview> {
     const campaign = await this.getCampaign(userId, probaCampaignId);
     if (opts.trigger === 'schedule' && !campaign.reviewEnabled) {
@@ -575,6 +575,7 @@ export class AnalyticsService {
           ...(intent === 'propose_cap' || intent === 'propose_raise'
             ? {
                 dailyBudget,
+                ...(opts.lifetimeBudget !== undefined ? { lifetimeBudget: opts.lifetimeBudget } : {}),
                 currentDailyBudget: campaign.currentDailyBudget,
                 ...(campaign.currency ? { currency: campaign.currency } : {}),
                 ...(intent === 'propose_raise' ? { rebalanceCeiling: opts.rebalanceCeiling } : {}),
@@ -1020,10 +1021,22 @@ export class AnalyticsService {
           const others = [...budgets.entries()].filter(([id]) => id !== move.probaCampaignId).reduce((s, [, v]) => s + v, 0);
           rebalanceCeiling = Math.round((ceiling - others) * 100) / 100;
         }
+        let lifetimeBudget: number | undefined;
+        if (move.kind === 'set_budget') {
+          const totalDays = typeof plan.durationDays === 'number' && plan.durationDays > 0 ? plan.durationDays : ADS_DEFAULT_RUN_DAYS;
+          const cell = cells.find((c) => c.probaCampaignId === move.probaCampaignId);
+          const campaign = campaigns.find((c) => c.probaCampaignId === move.probaCampaignId);
+          const alreadySpent = typeof cell?.metrics?.spend === 'number' && Number.isFinite(cell.metrics.spend) ? cell.metrics.spend : 0;
+          const parsedCreated = campaign ? Date.parse(campaign.createdAt) : Number.NaN;
+          const elapsedDays = Number.isFinite(parsedCreated) ? Math.max(0, (this.now().getTime() - parsedCreated) / 86_400_000) : 0;
+          const remainingDays = Math.max(1, Math.ceil(totalDays - elapsedDays));
+          const additionalLifetime = remainingTotal !== null ? Math.min(move.to * remainingDays, remainingTotal) : move.to * remainingDays;
+          lifetimeBudget = Math.round((alreadySpent + additionalLifetime) * 100) / 100;
+        }
         const review = await this.runReview(userId, move.probaCampaignId, {
           trigger: 'manual',
           intent,
-          ...(move.kind === 'set_budget' ? { dailyBudget: move.to } : {}),
+          ...(move.kind === 'set_budget' ? { dailyBudget: move.to, lifetimeBudget } : {}),
           ...(rebalanceCeiling !== undefined ? { rebalanceCeiling } : {}),
         });
         const proposal = (
@@ -2156,6 +2169,10 @@ export class AnalyticsService {
     return this.options.client.createRun(request, token);
   }
 
+  async emitEpisodeSummary(input: EpisodeSummaryInput): Promise<void> {
+    await emitEpisodeSummaryAudit(this.options.audit, this.workspaceId, input);
+  }
+
   private async audit(
     client: PoolClient,
     userId: string,
@@ -2199,4 +2216,66 @@ function rank(m: RebalanceMove): number {
   if (m.kind === 'pause') return 0;
   if (m.kind === 'set_budget') return m.to < m.from ? 1 : 2;
   return 3;
+}
+
+export const EPISODE_SUMMARY_MAX_CHARS = 400;
+
+export interface EpisodeSummaryInput {
+  userId: string;
+  goalId: string;
+  threadId?: string;
+  wakeKind: 'handle_execution_feedback' | 'autonomous_signal';
+  reason: string;
+  platform?: string;
+  remainingGoalTotal?: number | null;
+  currency?: string;
+  outcome: 'success' | 'failure';
+  actionTaken?: string;
+}
+
+/** Build a compact (<= 400 chars) episode summary for proba-memory rolling history. */
+export function buildEpisodeSummaryText(input: EpisodeSummaryInput): string {
+  const parts = [
+    `[${input.wakeKind}]`,
+    `goal=${input.goalId}`,
+    ...(input.platform ? [`platform=${input.platform}`] : []),
+    `reason=${input.reason}`,
+    ...(input.remainingGoalTotal !== undefined && input.remainingGoalTotal !== null
+      ? [`remaining=${input.currency ?? ''}${input.remainingGoalTotal}`]
+      : []),
+    `outcome=${input.outcome}`,
+    ...(input.actionTaken ? [`action=${input.actionTaken}`] : []),
+  ];
+  return parts.join(' ').slice(0, EPISODE_SUMMARY_MAX_CHARS);
+}
+
+/** Emit a compact Episode Summary audit event so proba-memory persists rolling compressed history. */
+export async function emitEpisodeSummaryAudit(
+  audit: HubAudit,
+  workspaceId: string,
+  input: EpisodeSummaryInput
+): Promise<void> {
+  const summary = buildEpisodeSummaryText(input);
+  await audit.emit(
+    {
+      action: 'brain.decision_made',
+      outcome: input.outcome,
+      userId: input.userId,
+      workspaceId,
+      goalId: input.goalId,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      target: { type: 'goal', id: input.goalId },
+      tags: ['episode_summary', input.wakeKind],
+      details: {
+        job: 'episode_summary',
+        wakeKind: input.wakeKind,
+        reason: input.reason,
+        ...(input.platform ? { platform: input.platform } : {}),
+        ...(input.remainingGoalTotal !== undefined ? { remainingGoalTotal: input.remainingGoalTotal } : {}),
+        summary,
+        grantsSpend: false,
+      },
+    },
+    { bestEffort: true }
+  );
 }
