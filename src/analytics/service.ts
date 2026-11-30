@@ -2062,7 +2062,13 @@ export class AnalyticsService {
     if (base) return base;
     // Goal daily cap across cells: Ads frees a paused cell's daily allocation, and this resume goes straight to the
     // provider, so the Hub checks the goal's live total itself before turning a cell back on.
-    const goalDaily = typeof budget.daily === 'number' && budget.daily > 0 ? budget.daily : null;
+    // For total-budget goals (e.g. £10 total -> derived daily 1.42), the approved plan's dailyBudget
+    // (e.g. £5/day over 2 days) is the effective daily cap within totalCap.
+    const rawBudgetDaily = typeof budget.daily === 'number' && budget.daily > 0 ? budget.daily : null;
+    const goalDaily =
+      totalCap !== null && approvedDaily !== null && (rawBudgetDaily === null || approvedDaily > rawBudgetDaily)
+        ? approvedDaily
+        : rawBudgetDaily;
     if (goalDaily !== null && this.options.delivery) {
       let others = 0;
       for (const o of (await this.listCampaigns(userId)).filter((k) => k.goalId === c.goalId && k.probaCampaignId !== c.probaCampaignId)) {

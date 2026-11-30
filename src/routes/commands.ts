@@ -18,6 +18,8 @@ import {
   verifyAndConsumeApprovalToken,
   type SpendAskRow,
 } from '../auth/approval-token.js';
+import { config } from '../config.js';
+import { enqueueGoalPlan } from '../analytics/goal-planner-queue.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -353,6 +355,45 @@ export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoute
       }
 
       return reply.code(200).send(minted);
+    }
+  );
+
+  fastify.post<{ Params: { goalId: string }; Body: { consent?: unknown; reason?: unknown } }>(
+    '/goals/:goalId/plan-async',
+    {
+      onRequest: [fastify.authenticate],
+    },
+    async (request, reply) => {
+      const { goalId } = request.params;
+      if (!UUID_RE.test(goalId)) {
+        return reply.code(400).send({ error: 'Invalid goalId' });
+      }
+      const body = (request.body ?? {}) as { consent?: unknown; reason?: unknown };
+      if (body.consent !== true) {
+        return reply.code(400).send({ error: 'Explicit user consent (consent: true) is required for background planning' });
+      }
+      const userId = request.user!.id;
+      const goal = (
+        await pool.query<{ id: string; thread_id: string | null }>(
+          'SELECT id, thread_id FROM goals WHERE id = $1 AND user_id = $2',
+          [goalId, userId]
+        )
+      ).rows[0];
+      if (!goal || !goal.thread_id) {
+        return reply.code(404).send({ error: 'Goal or thread not found' });
+      }
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim().length > 0
+          ? body.reason.trim().slice(0, 120)
+          : 'user_consented_async_plan';
+      const streamId = await enqueueGoalPlan({
+        workspaceId: config.audit.workspaceId,
+        userId,
+        goalId,
+        threadId: goal.thread_id,
+        reason,
+      });
+      return reply.code(202).send({ queued: true, streamId, goalId, threadId: goal.thread_id });
     }
   );
 }
