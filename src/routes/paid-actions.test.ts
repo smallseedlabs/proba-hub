@@ -108,4 +108,110 @@ describe('H3-05 paid_actions persistence and per-goal cost sum', () => {
     });
     await app.close();
   });
+
+  it('persists POST /v1/internal/paid-actions with omitted/null workspaceId and returns 400 on FK/constraint errors instead of 500', async () => {
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const pendingGoalId = '33333333-3333-4333-8333-333333333333';
+    const unknownUserId = '44444444-4444-4444-8444-444444444444';
+
+    vi.doMock('../db/client.js', () => ({
+      pool: {
+        query: async (sql: string, params: unknown[] = []) => {
+          if (sql.includes('INSERT INTO paid_actions')) {
+            const [workspaceId, gId, uId, actionType, cost, justification] = params as [
+              string,
+              string,
+              string,
+              string,
+              number,
+              string,
+              string,
+            ];
+            if (uId === unknownUserId) {
+              const err = new Error('insert or update on table "paid_actions" violates foreign key constraint "paid_actions_user_id_fkey"') as Error & { code: string };
+              err.code = '23503';
+              throw err;
+            }
+            return {
+              rows: [
+                {
+                  id: 'pa-internal-1',
+                  workspace_id: workspaceId,
+                  goal_id: gId,
+                  action_type: actionType,
+                  estimated_cost_usd: cost,
+                  justification,
+                  created_at: '2026-11-30T00:00:00Z',
+                },
+              ],
+              rowCount: 1,
+            };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      },
+    }));
+
+    const { internalAssetRoutes } = await import('./assets.js');
+    const app = Fastify();
+    await app.register(internalAssetRoutes, {
+      prefix: '/v1/internal',
+      service: {} as never,
+      internalToken: 'test-internal-token',
+    });
+
+    const okNullWorkspace = await app.inject({
+      method: 'POST',
+      url: '/v1/internal/paid-actions',
+      headers: { authorization: 'Bearer test-internal-token' },
+      payload: {
+        workspaceId: null,
+        goalId: pendingGoalId,
+        userId,
+        actionType: 'llm_call',
+        estimatedCostUsd: 0.015,
+        justification: 'user_requested',
+        evidence: 'model=deepseek-chat; provider=deepseek; step=create_goal',
+      },
+    });
+    expect(okNullWorkspace.statusCode).toBe(201);
+    expect(okNullWorkspace.json()).toMatchObject({
+      ok: true,
+      action: { id: 'pa-internal-1', goal_id: pendingGoalId, action_type: 'llm_call' },
+    });
+
+    const fkFailure = await app.inject({
+      method: 'POST',
+      url: '/v1/internal/paid-actions',
+      headers: { authorization: 'Bearer test-internal-token' },
+      payload: {
+        goalId: pendingGoalId,
+        userId: unknownUserId,
+        actionType: 'media_generate',
+        estimatedCostUsd: 0.08,
+        justification: 'no_usable_site_image',
+        evidence: 'provider=fal; model=flux',
+      },
+    });
+    expect(fkFailure.statusCode).toBe(400);
+    expect(fkFailure.json()).toMatchObject({ error: 'invalid_paid_action' });
+
+    const invalidEvidence = await app.inject({
+      method: 'POST',
+      url: '/v1/internal/paid-actions',
+      headers: { authorization: 'Bearer test-internal-token' },
+      payload: {
+        goalId: pendingGoalId,
+        userId,
+        actionType: 'llm_call',
+        estimatedCostUsd: 0.01,
+        justification: 'user_requested',
+        evidence: '   ',
+      },
+    });
+    expect(invalidEvidence.statusCode).toBe(400);
+    expect(invalidEvidence.json()).toMatchObject({ error: 'invalid_body' });
+
+    await app.close();
+  });
 });

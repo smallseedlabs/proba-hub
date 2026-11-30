@@ -20,6 +20,7 @@ import { AnalyticsService, type AnalyticsServiceOptions } from './analytics/serv
 import { HubCampaignDeliveryResolver } from './analytics/delivery.js';
 import { startAnalyticsScheduler, stopAnalyticsScheduler } from './analytics/scheduler.js';
 import { startEventGatekeeper, stopEventGatekeeper } from './analytics/event-gatekeeper.js';
+import { startGoalPlannerQueue, stopGoalPlannerQueue } from './analytics/goal-planner-queue.js';
 import { assertAnalyticsProductionGuards } from './analytics/production-guards.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { assetRoutes, internalAssetRoutes } from './routes/assets.js';
@@ -256,12 +257,23 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
         });
       }
     }
+    if (config.redis.url) {
+      await startGoalPlannerQueue({
+        onPlan: async (job) => {
+          await processor.runAsyncGoalPlan(job);
+        },
+        onError: async (job, err) => {
+          await processor.publishGoalPlannerError(job, err);
+        },
+      });
+    }
     fastify.addHook('onClose', async () => {
       await stopOutboxRelay();
       await stopAuditRelay();
       stopAskExpiryJob();
       stopAnalyticsScheduler();
       await stopEventGatekeeper();
+      await stopGoalPlannerQueue();
     });
   }
 

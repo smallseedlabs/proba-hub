@@ -288,6 +288,8 @@ export { extractPlatformMinimum, persistPlatformMinimumToMemory, type ExtractedP
 /** Server-verified extras for one command: set only by the route after it consumed the click's approval token. */
 export interface ProcessCommandOptions {
   oneClick?: OneClickPlanBinding;
+  /** Internal: prevents recursive runOneClickFollowUps when auto-approving a claimed create ask. */
+  skipOneClickFollowUps?: boolean;
 }
 
 function canonicalLandingUrl(value: string): string {
@@ -353,7 +355,7 @@ export class CommandProcessor {
     // Only now are the events committed and visible to the relay. Kicking from
     // inside the transaction callback raced COMMIT and fell back to the poll.
     void kickOutboxRelay();
-    if (envelope.type === 'answer_ask' && envelope.threadId) {
+    if (envelope.type === 'answer_ask' && envelope.threadId && !opts.skipOneClickFollowUps) {
       await this.runOneClickFollowUps(userId, envelope.threadId);
     }
     return result;
@@ -1727,58 +1729,65 @@ export class CommandProcessor {
    */
   private async runOneClickFollowUps(userId: string, threadId: string): Promise<void> {
     try {
-      const toAnswer = await transaction(async (client) =>
-        (
-          await client.query<{ id: string; goal_id: string | null; create_ask_id: string; binding: unknown }>(
-            `UPDATE launch_grants SET auto_answered_at = $3
-             WHERE thread_id = $1 AND user_id = $2 AND status = 'claimed' AND auto_answered_at IS NULL
-             RETURNING id, goal_id, create_ask_id, binding`,
-            [threadId, userId, this.now().toISOString()]
-          )
-        ).rows
-      );
-      for (const g of toAnswer) {
-        await getAudit().emit(
-          {
-            action: 'approval.granted',
-            outcome: 'success',
-            userId,
-            threadId,
-            target: { type: 'ask', id: g.create_ask_id },
-            details: { askType: 'action_approval', via: 'one_click_grant', grantId: g.id },
-          },
-          { bestEffort: true }
+      const maxAutoApproveRounds = 10;
+      for (let round = 0; round < maxAutoApproveRounds; round += 1) {
+        const toAnswer = await transaction(async (client) =>
+          (
+            await client.query<{ id: string; goal_id: string | null; create_ask_id: string; binding: unknown }>(
+              `UPDATE launch_grants SET auto_answered_at = $3
+               WHERE thread_id = $1 AND user_id = $2 AND status = 'claimed' AND auto_answered_at IS NULL
+               RETURNING id, goal_id, create_ask_id, binding`,
+              [threadId, userId, this.now().toISOString()]
+            )
+          ).rows
         );
-        const answerResult = await this.processCommand(userId, {
-          kind: 'command',
-          type: 'answer_ask',
-          clientMsgId: randomUUID(),
-          threadId,
-          sentAt: this.now().toISOString(),
-          payload: { askId: g.create_ask_id, choice: 'approve' },
-        } as CommandEnvelope);
-        const refusedEvent = answerResult.events.find((ev) => {
-          if (ev.type !== 'error') return false;
-          const p = (ev.payload ?? {}) as Record<string, unknown>;
-          const code = String(p.errorCode ?? p.code ?? '').toLowerCase();
-          const msg = String(p.message ?? '').toLowerCase();
-          return code === 'provider_refused' || msg.includes('provider_refused');
-        });
-        if (refusedEvent && g.goal_id) {
-          const binding = parseOneClickBinding(g.binding);
-          const p = (refusedEvent.payload ?? {}) as Record<string, unknown>;
-          await this.handleExecutionFeedback({
+        if (toAnswer.length === 0) break;
+        for (const g of toAnswer) {
+          await getAudit().emit(
+            {
+              action: 'approval.granted',
+              outcome: 'success',
+              userId,
+              threadId,
+              target: { type: 'ask', id: g.create_ask_id },
+              details: { askType: 'action_approval', via: 'one_click_grant', grantId: g.id },
+            },
+            { bestEffort: true }
+          );
+          const answerResult = await this.processCommand(
             userId,
-            threadId,
-            goalId: g.goal_id,
-            grantId: g.id,
-            platform: binding?.platform ?? 'unknown',
-            errorMessage: String(p.message ?? 'provider_refused'),
-            errorDetails: p,
-            currency: binding?.currency,
+            {
+              kind: 'command',
+              type: 'answer_ask',
+              clientMsgId: randomUUID(),
+              threadId,
+              sentAt: this.now().toISOString(),
+              payload: { askId: g.create_ask_id, choice: 'approve' },
+            } as CommandEnvelope,
+            { skipOneClickFollowUps: true }
+          );
+          const refusedEvent = answerResult.events.find((ev) => {
+            if (ev.type !== 'error') return false;
+            const p = (ev.payload ?? {}) as Record<string, unknown>;
+            const code = String(p.errorCode ?? p.code ?? '').toLowerCase();
+            const msg = String(p.message ?? '').toLowerCase();
+            return code === 'provider_refused' || msg.includes('provider_refused');
           });
+          if (refusedEvent && g.goal_id) {
+            const binding = parseOneClickBinding(g.binding);
+            const p = (refusedEvent.payload ?? {}) as Record<string, unknown>;
+            await this.handleExecutionFeedback({
+              userId,
+              threadId,
+              goalId: g.goal_id,
+              grantId: g.id,
+              platform: binding?.platform ?? 'unknown',
+              errorMessage: String(p.message ?? 'provider_refused'),
+              errorDetails: p,
+              currency: binding?.currency,
+            });
+          }
         }
-        return; // that answer's own follow-up activates
       }
       const answered = (
         await transaction(async (client) =>
@@ -1801,8 +1810,8 @@ export class CommandProcessor {
                 (
                   await client.query<{ proba_campaign_id: string }>(
                     `SELECT proba_campaign_id FROM analytics_campaigns
-                     WHERE user_id = $1 AND goal_id = $2 AND created_at >= $3 AND provider_campaign_id IS NOT NULL
-                       AND platform = $4`,
+                     WHERE user_id = $1 AND goal_id = $2 AND created_at >= ($3::timestamptz - interval '5 seconds')
+                       AND provider_campaign_id IS NOT NULL AND platform = $4`,
                     [userId, g.goal_id, g.claimed_at, binding?.platform ?? '']
                   )
                 ).rows
@@ -2023,6 +2032,49 @@ export class CommandProcessor {
       currency: budgetInfo.currency,
       outcome,
     });
+  }
+
+  /**
+   * Execute a deferred goal-planning job from `proba.goal.planner`, invoking the Brain
+   * and publishing the resulting Launch Card / reply (or error) to SSE (`events` + `outbox`).
+   */
+  async runAsyncGoalPlan(input: {
+    workspaceId: string;
+    userId: string;
+    goalId: string;
+    threadId: string;
+    reason: string;
+  }): Promise<void> {
+    await this.processCommand(input.userId, {
+      kind: 'command',
+      type: 'send_message',
+      clientMsgId: randomUUID(),
+      threadId: input.threadId,
+      sentAt: this.now().toISOString(),
+      payload: {
+        text: `Async goal planning (${input.reason}): complete research and generate the campaign launch card for goal ${input.goalId}.`,
+        goalId: input.goalId,
+        plannerReason: input.reason,
+      },
+    } as CommandEnvelope);
+  }
+
+  async publishGoalPlannerError(
+    input: { userId: string; goalId: string; threadId: string; reason: string },
+    error: unknown
+  ): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    await transaction(async (client) => {
+      const event = await this.createErrorEvent(
+        client,
+        input.userId,
+        input.threadId,
+        'goal_planner_failed',
+        `Background goal planning failed (${input.reason}): ${message}`
+      );
+      await this.addToOutbox(client, input.userId, event.id);
+    });
+    void kickOutboxRelay();
   }
 
   private async computeRemainingGoalBudget(

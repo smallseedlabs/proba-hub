@@ -3,7 +3,7 @@
 CREATE TABLE IF NOT EXISTS paid_actions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id VARCHAR(128) NOT NULL,
-  goal_id UUID NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  goal_id UUID NOT NULL,
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   action_type VARCHAR(64) NOT NULL,
   estimated_cost_usd NUMERIC(12, 4) NOT NULL DEFAULT 0,

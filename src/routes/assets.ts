@@ -216,18 +216,18 @@ export async function internalAssetRoutes(fastify: FastifyInstance, options: Int
     { onRequest: [authorizeInternal] },
     async (request, reply) => {
       const schema = z.object({
-        workspaceId: z.string().min(1).max(128).optional(),
+        workspaceId: z.string().min(1).max(128).nullish(),
         goalId: z.string().uuid(),
         userId: z.string().uuid(),
         actionType: z.enum(['media_generate', 'research_paid', 'llm_call']),
-        estimatedCostUsd: z.number().nonnegative(),
+        estimatedCostUsd: z.number().nonnegative().finite(),
         justification: z.enum([
           'no_usable_site_image',
           'format_mismatch',
           'existing_asset_rejected_quality',
           'user_requested',
         ]),
-        evidence: z.string().min(1).max(2000),
+        evidence: z.string().trim().min(1).max(2000),
       });
       const parsed = schema.safeParse(request.body);
       if (!parsed.success) {
@@ -235,13 +235,24 @@ export async function internalAssetRoutes(fastify: FastifyInstance, options: Int
       }
       const { workspaceId, goalId, userId, actionType, estimatedCostUsd, justification, evidence } = parsed.data;
       const effectiveWorkspaceId = workspaceId ?? config.audit.workspaceId ?? 'seedbed';
-      const inserted = await pool.query(
-        `INSERT INTO paid_actions (workspace_id, goal_id, user_id, action_type, estimated_cost_usd, justification, evidence)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         RETURNING id, workspace_id, goal_id, action_type, estimated_cost_usd, justification, created_at`,
-        [effectiveWorkspaceId, goalId, userId, actionType, estimatedCostUsd, justification, evidence]
-      );
-      return reply.code(201).send({ ok: true, action: inserted.rows[0] });
+      try {
+        const inserted = await pool.query(
+          `INSERT INTO paid_actions (workspace_id, goal_id, user_id, action_type, estimated_cost_usd, justification, evidence)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id, workspace_id, goal_id, action_type, estimated_cost_usd, justification, created_at`,
+          [effectiveWorkspaceId, goalId, userId, actionType, estimatedCostUsd, justification, evidence]
+        );
+        return reply.code(201).send({ ok: true, action: inserted.rows[0] });
+      } catch (err) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        if (code === '23503' || code === '23502' || code === '23514' || code === '22P02' || code === '22001') {
+          return reply.code(400).send({
+            error: 'invalid_paid_action',
+            message: err instanceof Error ? err.message : 'Invalid paid action reference or value',
+          });
+        }
+        throw err;
+      }
     }
   );
 

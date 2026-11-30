@@ -39,6 +39,7 @@ export const migrations: Migration[] = [
   { id: 20, name: 'launch_grants', file: '020_launch_grants.sql' },
   { id: 21, name: 'launch_grant_cells', file: '021_launch_grant_cells.sql' },
   { id: 22, name: 'launch_grant_deferred', file: '022_launch_grant_deferred.sql' },
+  { id: 23, name: 'paid_actions_drop_goal_fk', file: '023_paid_actions_drop_goal_fk.sql' },
 ];
 
 async function ensureMigrationsTable(): Promise<void> {
