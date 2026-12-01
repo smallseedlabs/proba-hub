@@ -34,6 +34,9 @@ export interface ProviderAccount {
   currency?: string;
   businessId?: string;
   businessName?: string;
+  account_status?: number;
+  disable_reason?: number;
+  billingReady?: boolean;
 }
 
 export type ProviderOAuthErrorCode =

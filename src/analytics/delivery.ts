@@ -56,6 +56,8 @@ export interface RedditEntityRecord {
   rejection_reason?: string | null;
   post_url?: string | null;
   preview_url?: string | null;
+  start_time?: string | null;
+  created_at?: string | null;
 }
 
 const DELIVERY_CAUSE_LABELS: Record<string, string> = {
@@ -544,11 +546,12 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
       );
 
       const postId = strOrNull(matchingAds[0]?.post_id);
+      const campaignStartTime = strOrNull(campaignObj?.start_time) ?? strOrNull(campaignObj?.created_at);
       const [postObj, nativeMetrics] = await Promise.all([
         postId
           ? this.getObject(issued.accessToken, `/posts/${encodeURIComponent(postId)}`).catch(() => null)
           : Promise.resolve(null),
-        this.fetchRedditCampaignMetrics(issued.accessToken, accountId, input.providerCampaignId, now).catch(() => null),
+        this.fetchRedditCampaignMetrics(issued.accessToken, accountId, input.providerCampaignId, now, campaignStartTime).catch(() => null),
       ]);
 
       const baseStatus = deriveProviderDeliveryStatus({
@@ -606,10 +609,16 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
     accessToken: string,
     accountId: string,
     campaignId: string,
-    now: Date
+    now: Date,
+    startTime?: string | null
   ): Promise<Record<string, number> | null> {
     const endsAt = `${now.toISOString().slice(0, 13)}:00:00Z`;
-    const startsAt = `${new Date(now.getTime() - 14 * 86_400_000).toISOString().slice(0, 13)}:00:00Z`;
+    const parsedStart = startTime ? Date.parse(startTime) : Number.NaN;
+    const startDate =
+      Number.isFinite(parsedStart) && parsedStart <= now.getTime()
+        ? new Date(parsedStart)
+        : new Date(now.getTime() - 90 * 86_400_000);
+    const startsAt = `${startDate.toISOString().slice(0, 13)}:00:00Z`;
     const res = await this.fetchImpl(
       `${this.apiBase}/ad_accounts/${encodeURIComponent(accountId)}/reports?page.size=100`,
       {
@@ -717,7 +726,7 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
         { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs) }
       ).catch(() => null),
       this.fetchImpl(
-        `${META_GRAPH_API_BASE}/${encodeURIComponent(campaignId)}/insights?fields=impressions,clicks,spend,reach,frequency,ctr,cpc,cpm,actions&date_preset=last_14d`,
+        `${META_GRAPH_API_BASE}/${encodeURIComponent(campaignId)}/insights?fields=impressions,clicks,spend,reach,frequency,ctr,cpc,cpm,actions&date_preset=maximum`,
         { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs) }
       ).catch(() => null),
     ]);

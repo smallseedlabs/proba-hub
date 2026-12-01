@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import rateLimit from '@fastify/rate-limit';
 import { z } from 'zod';
 import { TokenVerificationError } from '../auth/assertions/errors.js';
+import { isMultiTenantEnabled, workspaceIdForUser } from '../config.js';
 import { ConnectionError, type ConnectionsService } from '../connections/service.js';
 import { CONNECTION_PROVIDERS, isConnectionProvider, PROVIDER_DISPLAY_NAMES, type ConnectionProviderId } from '../connections/provider.js';
 import type { AdsServiceTokenVerifier } from '../connections/service-token.js';
@@ -32,6 +33,9 @@ export async function connectionRoutes(fastify: FastifyInstance, options: Connec
     return options.service;
   };
 
+  const workspaceFor = (service: ConnectionsService, userId: string): string =>
+    isMultiTenantEnabled() ? workspaceIdForUser(userId) : service.workspaceId;
+
   fastify.get('/connections', { onRequest: [fastify.authenticate] }, async (request) => {
     if (!options.service) {
       return {
@@ -44,8 +48,34 @@ export async function connectionRoutes(fastify: FastifyInstance, options: Connec
         })),
       };
     }
-    return { enabled: true, workspaceId: options.service.workspaceId, connections: await options.service.list(request.user!.id) };
+    const workspaceId = workspaceFor(options.service, request.user!.id);
+    return { enabled: true, workspaceId, connections: await options.service.list(request.user!.id, workspaceId) };
   });
+
+  fastify.get<{ Querystring: { accountId?: string } }>(
+    '/connections/meta/pixels',
+    {
+      onRequest: [fastify.authenticate],
+      schema: {
+        querystring: {
+          type: 'object',
+          properties: {
+            accountId: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+        },
+      },
+    },
+    async (request) => {
+      if (!options.service) return { pixels: [] };
+      try {
+        const workspaceId = workspaceFor(options.service, request.user!.id);
+        const pixels = await options.service.listMetaPixels(request.user!.id, request.query.accountId, workspaceId);
+        return { pixels };
+      } catch {
+        return { pixels: [] };
+      }
+    }
+  );
 
   fastify.post<{ Params: { provider: ConnectionProviderId } }>(
     '/connections/:provider/start',
@@ -54,7 +84,7 @@ export async function connectionRoutes(fastify: FastifyInstance, options: Connec
       const service = need(reply);
       if (!service) return;
       try {
-        return await service.start(request.user!.id, request.params.provider);
+        return await service.start(request.user!.id, request.params.provider, workspaceFor(service, request.user!.id));
       } catch (error) {
         return sendError(reply, error);
       }
@@ -83,7 +113,14 @@ export async function connectionRoutes(fastify: FastifyInstance, options: Connec
       const service = need(reply);
       if (!service) return;
       try {
-        return { connection: await service.complete(request.user!.id, request.params.provider, request.body) };
+        return {
+          connection: await service.complete(
+            request.user!.id,
+            request.params.provider,
+            request.body,
+            workspaceFor(service, request.user!.id)
+          ),
+        };
       } catch (error) {
         return sendError(reply, error);
       }
@@ -108,7 +145,14 @@ export async function connectionRoutes(fastify: FastifyInstance, options: Connec
       const service = need(reply);
       if (!service) return;
       try {
-        return { connection: await service.selectAccount(request.user!.id, request.params.provider, request.body.accountId) };
+        return {
+          connection: await service.selectAccount(
+            request.user!.id,
+            request.params.provider,
+            request.body.accountId,
+            workspaceFor(service, request.user!.id)
+          ),
+        };
       } catch (error) {
         return sendError(reply, error);
       }
@@ -122,7 +166,13 @@ export async function connectionRoutes(fastify: FastifyInstance, options: Connec
       const service = need(reply);
       if (!service) return;
       try {
-        return { connection: await service.disconnect(request.user!.id, request.params.provider) };
+        return {
+          connection: await service.disconnect(
+            request.user!.id,
+            request.params.provider,
+            workspaceFor(service, request.user!.id)
+          ),
+        };
       } catch (error) {
         return sendError(reply, error);
       }

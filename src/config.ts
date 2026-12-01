@@ -6,6 +6,17 @@ import { reviewBoundsFrom } from './analytics/reviewer.js';
 /** Id of the workspace every user belongs to until the Hub models workspaces. */
 export const DEFAULT_WORKSPACE_ID = 'seedbed';
 
+export function isMultiTenantEnabled(): boolean {
+  const raw = process.env.HUB_MULTI_TENANT?.trim().toLowerCase();
+  if (raw === undefined || raw === '') return false;
+  return !['false', '0', 'no', 'off'].includes(raw);
+}
+
+export function workspaceIdForUser(userId: string, multiTenant = isMultiTenantEnabled()): string {
+  if (!multiTenant) return process.env.AUDIT_WORKSPACE_ID || DEFAULT_WORKSPACE_ID;
+  return `ws_${userId}`;
+}
+
 loadEnv();
 
 function envBool(name: string, fallback: boolean): boolean {
@@ -243,6 +254,12 @@ export const config = {
     tokenTtlSeconds: Math.min(120, Math.max(1, envInt('HUB_GATEWAY_TOKEN_TTL_SECONDS', 120))),
   },
 
+  /** Optional memory-api service for persisting learned platform constraints (best-effort). */
+  memoryApi: {
+    url: (process.env.MEMORY_API_URL || '').trim().replace(/\/+$/, ''),
+    timeoutMs: envInt('MEMORY_API_TIMEOUT_MS', 5_000),
+  },
+
   /**
    * Analytics and action bot (Hub side). Scheduled evaluator reviews are OFF by
    * default and only run when the gateway is enabled. There is no setting that
@@ -334,6 +351,16 @@ export const config = {
     retainPublishedMs: envInt('AUDIT_OUTBOX_RETAIN_MS', 24 * 60 * 60 * 1000),
     /** Approximate XADD MAXLEN for the stream. 0 = unbounded. */
     maxStreamLength: envInt('AUDIT_STREAM_MAXLEN', 0),
+  },
+
+  /** Per-user workspace isolation (disabled by default for local/test compatibility). */
+  multiTenant: envBool('HUB_MULTI_TENANT', false),
+
+  /** Billing and spend-cap configuration for /v1/billing/summary. */
+  billing: {
+    currency: (process.env.HUB_BILLING_CURRENCY || 'USD').trim().toUpperCase() || 'USD',
+    monthlySpendCap: envNumber('HUB_MONTHLY_SPEND_CAP', envNumber('BRAIN_MAX_PLAN_BUDGET', 10000)),
+    dailySpendCap: envNumber('HUB_DAILY_SPEND_CAP', envNumber('BRAIN_MAX_ACTION_SPEND', 1000)),
   },
 
   log: {

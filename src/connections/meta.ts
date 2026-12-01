@@ -19,6 +19,21 @@ export const META_GRAPH_API_BASE = 'https://graph.facebook.com/v26.0';
 /** Graph API v21.0 expires on 21 Jan 2027 (developers.facebook.com/docs/graph-api/changelog/versions); v26.0 matches ad-domain. */
 export const META_SCOPES = ['ads_management', 'ads_read', 'pages_show_list', 'pages_read_engagement'] as const;
 
+export const META_ACCOUNT_STATUS_LABELS: Record<number, string> = {
+  1: 'ACTIVE',
+  2: 'DISABLED',
+  3: 'UNSETTLED',
+  7: 'PENDING_RISK_REVIEW',
+  9: 'IN_GRACE_PERIOD',
+  100: 'PENDING_CLOSURE',
+  101: 'CLOSED',
+};
+
+export interface MetaPixel {
+  id: string;
+  name: string;
+}
+
 export interface MetaOAuthConfig {
   clientId: string;
   clientSecret: string;
@@ -118,7 +133,7 @@ export class MetaConnectionAdapter implements ConnectionProviderAdapter {
   }
 
   async listAccounts(accessToken: string): Promise<ProviderAccount[]> {
-    const url = `${this.graphBase}/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=200`;
+    const url = `${this.graphBase}/me/adaccounts?fields=id,account_id,name,currency,account_status,disable_reason&limit=200`;
     const res = await this.send(url, {
       method: 'GET',
       headers: {
@@ -132,6 +147,8 @@ export class MetaConnectionAdapter implements ConnectionProviderAdapter {
         account_id?: string;
         name?: string;
         currency?: string;
+        account_status?: number;
+        disable_reason?: number;
         business?: { id?: string; name?: string };
       }>;
       error?: unknown;
@@ -148,12 +165,56 @@ export class MetaConnectionAdapter implements ConnectionProviderAdapter {
 
     return body.data
       .filter((row) => typeof row.id === 'string' && row.id.trim() !== '')
+      .map((row) => {
+        const hasStatus = typeof row.account_status === 'number' && Number.isFinite(row.account_status);
+        return {
+          id: row.id!.trim(),
+          name: (row.name || row.account_id || row.id!).trim(),
+          ...(row.currency ? { currency: row.currency } : {}),
+          ...(row.business?.id ? { businessId: row.business.id } : {}),
+          ...(row.business?.name ? { businessName: row.business.name } : {}),
+          ...(hasStatus
+            ? {
+                account_status: row.account_status,
+                billingReady: row.account_status === 1 || row.account_status === 9,
+              }
+            : {}),
+          ...(typeof row.disable_reason === 'number' && Number.isFinite(row.disable_reason)
+            ? { disable_reason: row.disable_reason }
+            : {}),
+        };
+      });
+  }
+
+  async listPixels(accessToken: string, accountId: string): Promise<MetaPixel[]> {
+    const normalizedId = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
+    const url = `${this.graphBase}/${encodeURIComponent(normalizedId)}/adspixels?fields=id,name&limit=100`;
+    const res = await this.send(url, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        accept: 'application/json',
+      },
+    });
+    const body = (await res.json().catch(() => null)) as {
+      data?: Array<{ id?: string; name?: string }>;
+      error?: unknown;
+    } | null;
+    if (res.status >= 400 || !body || !Array.isArray(body.data)) {
+      const fields = providerErrorFields(body, [accessToken, this.config.clientSecret]);
+      throw new ProviderOAuthError(
+        res.status >= 500 ? 'provider_unavailable' : 'provider_refused',
+        fields.providerMessage || `Meta pixels answered ${res.status}`,
+        res.status,
+        { step: 'list_accounts', status: res.status, path: `/${normalizedId}/adspixels`, ...fields }
+      );
+    }
+
+    return body.data
+      .filter((row) => typeof row.id === 'string' && row.id.trim() !== '')
       .map((row) => ({
         id: row.id!.trim(),
-        name: (row.name || row.account_id || row.id!).trim(),
-        ...(row.currency ? { currency: row.currency } : {}),
-        ...(row.business?.id ? { businessId: row.business.id } : {}),
-        ...(row.business?.name ? { businessName: row.business.name } : {}),
+        name: (row.name || row.id!).trim(),
       }));
   }
 

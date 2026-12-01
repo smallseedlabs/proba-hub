@@ -1,8 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { pool, transaction } from '../db/client.js';
 import type { HubAudit } from '../audit/service.js';
+import { isMultiTenantEnabled } from '../config.js';
 import { logger } from '../logger.js';
 import { connectionAad, type TokenCipher } from './crypto.js';
+import { META_ACCOUNT_STATUS_LABELS, MetaConnectionAdapter, type MetaPixel } from './meta.js';
 import {
   CONNECTION_PROVIDERS,
   PROVIDER_DISPLAY_NAMES,
@@ -94,6 +96,7 @@ interface ConnectionRow {
 
 export interface ConnectionsServiceOptions {
   workspaceId: string;
+  multiTenant?: boolean;
   providers: Partial<Record<ConnectionProviderId, ConnectionProviderAdapter>>;
   /** Exact redirect URI registered with each provider app. */
   redirectUris: Partial<Record<ConnectionProviderId, string>>;
@@ -124,6 +127,15 @@ export class ConnectionsService {
     return this.options.workspaceId;
   }
 
+  private isMultiTenant(): boolean {
+    return this.options.multiTenant ?? isMultiTenantEnabled();
+  }
+
+  private resolveWorkspace(workspaceId?: string): string {
+    if (workspaceId && this.isMultiTenant()) return workspaceId;
+    return this.options.workspaceId;
+  }
+
   private adapter(provider: ConnectionProviderId): ConnectionProviderAdapter {
     const adapter = this.options.providers[provider];
     const redirectUri = this.options.redirectUris[provider];
@@ -133,10 +145,11 @@ export class ConnectionsService {
     return adapter;
   }
 
-  private async load(provider: ConnectionProviderId): Promise<ConnectionRow | undefined> {
+  private async load(provider: ConnectionProviderId, workspaceId?: string): Promise<ConnectionRow | undefined> {
+    const ws = this.resolveWorkspace(workspaceId);
     const result = await pool.query<ConnectionRow>(
       'SELECT * FROM platform_connections WHERE workspace_id = $1 AND provider = $2',
-      [this.options.workspaceId, provider]
+      [ws, provider]
     );
     return result.rows[0];
   }
@@ -160,10 +173,9 @@ export class ConnectionsService {
     };
   }
 
-  async list(userId: string): Promise<ConnectionView[]> {
-    const result = await pool.query<ConnectionRow>('SELECT * FROM platform_connections WHERE workspace_id = $1', [
-      this.options.workspaceId,
-    ]);
+  async list(userId: string, workspaceId?: string): Promise<ConnectionView[]> {
+    const ws = this.resolveWorkspace(workspaceId);
+    const result = await pool.query<ConnectionRow>('SELECT * FROM platform_connections WHERE workspace_id = $1', [ws]);
     return CONNECTION_PROVIDERS.map((provider) =>
       this.view(
         provider,
@@ -174,19 +186,20 @@ export class ConnectionsService {
   }
 
   /** Begin OAuth: a fresh single-use state bound to this user, workspace and provider. */
-  async start(userId: string, provider: ConnectionProviderId): Promise<{ authorizeUrl: string; expiresAt: string }> {
+  async start(userId: string, provider: ConnectionProviderId, workspaceId?: string): Promise<{ authorizeUrl: string; expiresAt: string }> {
+    const ws = this.resolveWorkspace(workspaceId);
     let adapter: ConnectionProviderAdapter;
     try {
       adapter = this.adapter(provider);
     } catch (err) {
       await this.auditConnect(userId, provider, undefined, 'failure', 'provider_unavailable', {
         provider_error: { step: 'connect_start', providerMessage: 'provider not configured on this Hub' },
-      });
+      }, ws);
       throw err;
     }
-    const existing = await this.load(provider);
+    const existing = await this.load(provider, ws);
     if (existing && existing.connected_by !== userId) {
-      await this.auditConnect(userId, provider, existing.id, 'denied', 'connected_by_other', { provider_error: { step: 'connect_start' } });
+      await this.auditConnect(userId, provider, existing.id, 'denied', 'connected_by_other', { provider_error: { step: 'connect_start' } }, ws);
       throw new ConnectionError('connected_by_other', 'Another member connected this provider; they must disconnect it first', 409);
     }
     const redirectUri = this.options.redirectUris[provider]!;
@@ -196,7 +209,7 @@ export class ConnectionsService {
     await pool.query(
       `INSERT INTO platform_oauth_states (state_hash, workspace_id, provider, user_id, redirect_uri, expires_at)
        VALUES ($1,$2,$3,$4,$5,$6)`,
-      [sha256(state), this.options.workspaceId, provider, userId, redirectUri, expiresAt]
+      [sha256(state), ws, provider, userId, redirectUri, expiresAt]
     );
     return { authorizeUrl: adapter.authorizeUrl({ state, redirectUri }), expiresAt: expiresAt.toISOString() };
   }
@@ -205,24 +218,26 @@ export class ConnectionsService {
   async complete(
     userId: string,
     provider: ConnectionProviderId,
-    input: { code?: string; state: string; error?: string }
+    input: { code?: string; state: string; error?: string },
+    workspaceId?: string
   ): Promise<ConnectionView> {
+    const ws = this.resolveWorkspace(workspaceId);
     const adapter = this.adapter(provider);
     const consumed = await pool.query<{ redirect_uri: string }>(
       `UPDATE platform_oauth_states SET consumed_at = $5
          WHERE state_hash = $1 AND workspace_id = $2 AND provider = $3 AND user_id = $4
            AND consumed_at IS NULL AND expires_at > $5
        RETURNING redirect_uri`,
-      [sha256(input.state), this.options.workspaceId, provider, userId, this.now()]
+      [sha256(input.state), ws, provider, userId, this.now()]
     );
     const stateRow = consumed.rows[0];
     if (!stateRow) {
-      await this.auditConnect(userId, provider, undefined, 'denied', 'invalid_state');
+      await this.auditConnect(userId, provider, undefined, 'denied', 'invalid_state', {}, ws);
       throw new ConnectionError('invalid_state', 'This sign-in link is invalid, expired or was already used. Start again.', 400);
     }
     if (input.error || !input.code) {
       const code = input.error === 'access_denied' ? 'access_denied' : 'provider_error';
-      await this.auditConnect(userId, provider, undefined, 'denied', code);
+      await this.auditConnect(userId, provider, undefined, 'denied', code, {}, ws);
       throw new ConnectionError(code, input.error === 'access_denied' ? 'Access was not granted on the provider.' : 'The provider did not return a code.', 400);
     }
 
@@ -234,23 +249,23 @@ export class ConnectionsService {
       const code = err instanceof ProviderOAuthError ? err.code : 'provider_unavailable';
       const detail = providerDetail(err, 'token_exchange');
       logger.warn({ provider, errorCode: code, ...detail }, 'platform connection: code exchange failed');
-      await this.auditConnect(userId, provider, undefined, 'failure', code, { provider_error: detail });
+      await this.auditConnect(userId, provider, undefined, 'failure', code, { provider_error: detail }, ws);
       throw new ConnectionError(code, `The provider did not accept the sign-in${describeDetail(detail)}. Start again.`, 502);
     }
     const missing = adapter.scopes.filter((s) => tokens.scopes.length > 0 && !tokens.scopes.includes(s));
     if (missing.length > 0) {
-      await this.revokeUnstored(adapter, tokens.refreshToken!, userId, provider);
-      await this.auditConnect(userId, provider, undefined, 'denied', 'scope_missing', { missingScopes: missing });
+      await this.revokeUnstored(adapter, tokens.refreshToken!, userId, provider, ws);
+      await this.auditConnect(userId, provider, undefined, 'denied', 'scope_missing', { missingScopes: missing }, ws);
       throw new ConnectionError('scope_missing', `The grant is missing required scopes: ${missing.join(', ')}`, 400);
     }
     try {
       accounts = await adapter.listAccounts(tokens.accessToken);
     } catch (err) {
-      await this.revokeUnstored(adapter, tokens.refreshToken!, userId, provider);
+      await this.revokeUnstored(adapter, tokens.refreshToken!, userId, provider, ws);
       const code = err instanceof ProviderOAuthError ? err.code : 'provider_unavailable';
       const detail = providerDetail(err, 'list_accounts');
       logger.warn({ provider, errorCode: code, grantedScopes: tokens.scopes, ...detail }, 'platform connection: listing ad accounts failed');
-      await this.auditConnect(userId, provider, undefined, 'failure', code, { provider_error: detail });
+      await this.auditConnect(userId, provider, undefined, 'failure', code, { provider_error: detail }, ws);
       const hint =
         detail.status === 404 && detail.path === '/me/businesses'
           ? // Reddit Ads API v3: 404 on /me/businesses = no Ads member for this login ("Member ID not found").
@@ -265,13 +280,13 @@ export class ConnectionsService {
 
     const connectionId = randomUUID();
     const cipher = this.options.cipher;
-    const enc = cipher.encrypt(tokens.refreshToken!, connectionAad(this.options.workspaceId, provider, connectionId));
+    const enc = cipher.encrypt(tokens.refreshToken!, connectionAad(ws, provider, connectionId));
     const single = accounts.length === 1 ? accounts[0]! : undefined;
     const status: ConnectionStatus = single ? 'connected' : 'pending_account';
     const previous = await transaction(async (client) => {
       const prior = await client.query<ConnectionRow>(
         'SELECT * FROM platform_connections WHERE workspace_id = $1 AND provider = $2 FOR UPDATE',
-        [this.options.workspaceId, provider]
+        [ws, provider]
       );
       const old = prior.rows[0];
       if (old && old.connected_by !== userId) {
@@ -285,7 +300,7 @@ export class ConnectionsService {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$12,$12)`,
         [
           connectionId,
-          this.options.workspaceId,
+          ws,
           provider,
           status,
           userId,
@@ -301,7 +316,7 @@ export class ConnectionsService {
       );
       return old;
     }).catch(async (err) => {
-      await this.revokeUnstored(adapter, tokens.refreshToken!, userId, provider);
+      await this.revokeUnstored(adapter, tokens.refreshToken!, userId, provider, ws);
       throw err;
     });
     if (previous) {
@@ -317,18 +332,35 @@ export class ConnectionsService {
       accountSelected: !!single,
       ...(single ? { providerAccountId: single.id } : {}),
       replacedConnectionId: previous?.id,
-    });
-    return this.view(provider, await this.load(provider), userId);
+    }, ws);
+    return this.view(provider, await this.load(provider, ws), userId);
   }
 
   /** Pick the ad account this workspace's campaigns run on (one of the listed accounts). */
-  async selectAccount(userId: string, provider: ConnectionProviderId, accountId: string): Promise<ConnectionView> {
-    const row = await this.load(provider);
+  async selectAccount(
+    userId: string,
+    provider: ConnectionProviderId,
+    accountId: string,
+    workspaceId?: string
+  ): Promise<ConnectionView> {
+    const ws = this.resolveWorkspace(workspaceId);
+    const row = await this.load(provider, ws);
     if (!row) throw new ConnectionError('not_connected', 'Connect the provider first', 404);
     if (row.connected_by !== userId) throw new ConnectionError('not_owner', 'Only the member who connected can choose the account', 403);
     if (row.status === 'needs_reconnect') throw new ConnectionError('needs_reconnect', 'Reconnect the provider first', 409);
     const account = row.available_accounts.find((a) => a.id === accountId);
     if (!account) throw new ConnectionError('account_not_found', 'That account is not one this connection can manage', 400);
+    if (provider === 'meta' && typeof account.account_status === 'number') {
+      const billingReady = account.billingReady ?? (account.account_status === 1 || account.account_status === 9);
+      if (!billingReady) {
+        const label = META_ACCOUNT_STATUS_LABELS[account.account_status] ?? `STATUS_${account.account_status}`;
+        throw new ConnectionError(
+          'ad_account_billing_unready',
+          `This Meta ad account cannot run ads (${label}). Please update your payment method or account status in Meta Ads Manager before selecting it.`,
+          422
+        );
+      }
+    }
     await pool.query(
       `UPDATE platform_connections SET provider_account_id = $2, provider_account_name = $3, status = 'connected',
          account_selected_at = $4, updated_at = $4 WHERE id = $1`,
@@ -339,7 +371,7 @@ export class ConnectionsService {
         action: 'auth.session_issued',
         outcome: 'success',
         userId,
-        workspaceId: this.options.workspaceId,
+        workspaceId: ws,
         target: { type: 'platform_connection', id: row.id },
         details: {
           kind: 'platform_connection',
@@ -352,12 +384,40 @@ export class ConnectionsService {
       },
       { bestEffort: true }
     );
-    return this.view(provider, await this.load(provider), userId);
+    return this.view(provider, await this.load(provider, ws), userId);
+  }
+
+  /** Best-effort Meta Pixel discovery for conversion optimization. */
+  async listMetaPixels(userId: string, accountId?: string, workspaceId?: string): Promise<MetaPixel[]> {
+    const ws = this.resolveWorkspace(workspaceId);
+    const adapter = this.options.providers.meta as MetaConnectionAdapter | undefined;
+    if (!adapter || typeof adapter.listPixels !== 'function') return [];
+    const row = await this.load('meta', ws);
+    if (!row || row.connected_by !== userId || row.status === 'needs_reconnect') return [];
+    const targetAccountId = (accountId || row.provider_account_id || '').trim();
+    if (!targetAccountId) return [];
+    try {
+      const token = await this.accessToken(adapter, row, {
+        workspaceId: ws,
+        provider: 'meta',
+        purpose: 'preflight',
+        userId,
+        initiatedBy: 'user',
+      });
+      return await adapter.listPixels(token.accessToken, targetAccountId);
+    } catch (err) {
+      logger.warn(
+        { provider: 'meta', accountId: targetAccountId, err: err instanceof Error ? err.message : String(err) },
+        'platform connection: best-effort Meta pixel discovery failed'
+      );
+      return [];
+    }
   }
 
   /** Revoke the grant at the provider (best effort) and delete the stored connection. */
-  async disconnect(userId: string, provider: ConnectionProviderId): Promise<ConnectionView> {
-    const row = await this.load(provider);
+  async disconnect(userId: string, provider: ConnectionProviderId, workspaceId?: string): Promise<ConnectionView> {
+    const ws = this.resolveWorkspace(workspaceId);
+    const row = await this.load(provider, ws);
     if (!row) return this.view(provider, undefined, userId);
     if (row.connected_by !== userId) throw new ConnectionError('not_owner', 'Only the member who connected can disconnect', 403);
     const adapter = this.options.providers[provider];
@@ -369,7 +429,7 @@ export class ConnectionsService {
         action: 'auth.session_revoked',
         outcome: 'success',
         userId,
-        workspaceId: this.options.workspaceId,
+        workspaceId: ws,
         target: { type: 'platform_connection', id: row.id },
         details: {
           kind: 'platform_connection',
@@ -390,11 +450,11 @@ export class ConnectionsService {
    * caller maps to "unconfigured": not_connected, account_not_selected, needs_reconnect.
    */
   async issueAccessToken(input: IssueAccessTokenInput): Promise<IssuedAccessToken> {
-    if (input.workspaceId !== this.options.workspaceId) {
+    if (!this.isMultiTenant() && input.workspaceId !== this.options.workspaceId) {
       throw new ConnectionError('workspace_mismatch', 'unknown workspace', 403);
     }
     const adapter = this.adapter(input.provider);
-    const row = await this.load(input.provider);
+    const row = await this.load(input.provider, input.workspaceId);
     if (!row) throw new ConnectionError('not_connected', `${PROVIDER_DISPLAY_NAMES[input.provider]} is not connected for this workspace`, 409);
     if (row.status === 'needs_reconnect') throw new ConnectionError('needs_reconnect', 'The provider connection must be reconnected', 409);
     if (row.status !== 'connected' || !row.provider_account_id) {
@@ -504,7 +564,14 @@ export class ConnectionsService {
   }
 
   /** Revoke a grant that was never stored (refused scopes, listing failure, lost race); failures are audited. */
-  private async revokeUnstored(adapter: ConnectionProviderAdapter, refreshToken: string, userId: string, provider: ConnectionProviderId) {
+  private async revokeUnstored(
+    adapter: ConnectionProviderAdapter,
+    refreshToken: string,
+    userId: string,
+    provider: ConnectionProviderId,
+    workspaceId?: string
+  ) {
+    const ws = this.resolveWorkspace(workspaceId);
     try {
       await adapter.revoke(refreshToken);
     } catch (err) {
@@ -517,7 +584,7 @@ export class ConnectionsService {
           outcome: 'failure',
           actor: { type: 'service', id: 'connection-broker' },
           userId,
-          workspaceId: this.options.workspaceId,
+          workspaceId: ws,
           errorCode: 'token_revoke_failed',
           details: { kind: 'platform_connection', event: 'token_revoke_failed', job: 'provider_token_revoke', provider, reason: code, provider_error: detail },
         },
@@ -566,14 +633,16 @@ export class ConnectionsService {
     connectionId: string | undefined,
     outcome: 'success' | 'failure' | 'denied',
     errorCode?: string,
-    extra: Record<string, unknown> = {}
+    extra: Record<string, unknown> = {},
+    workspaceId?: string
   ) {
+    const ws = this.resolveWorkspace(workspaceId);
     await this.options.audit.emit(
       {
         action: outcome === 'success' ? 'auth.session_issued' : 'auth.denied',
         outcome,
         userId,
-        workspaceId: this.options.workspaceId,
+        workspaceId: ws,
         ...(connectionId ? { target: { type: 'platform_connection', id: connectionId } } : {}),
         ...(errorCode ? { errorCode } : {}),
         details: { kind: 'platform_connection', event: 'connect', provider, ...(connectionId ? { connectionId } : {}), ...extra },

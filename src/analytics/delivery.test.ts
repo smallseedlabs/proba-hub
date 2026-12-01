@@ -125,7 +125,7 @@ describe('deriveProviderDeliveryStatus', () => {
   });
 
   it('resolves commentsAllowed from Reddit post and extended nativeMetrics from reports', async () => {
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
       if (url.includes('/campaigns/cmp_1')) {
         return new Response(JSON.stringify({ data: { id: 'cmp_1', configured_status: 'ACTIVE', effective_status: 'ACTIVE' } }), { status: 200 });
       }
@@ -181,6 +181,12 @@ describe('deriveProviderDeliveryStatus', () => {
     });
 
     expect(status?.commentsAllowed).toBe(true);
+    const reportsCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/reports'));
+    const reportsBody = JSON.parse(String((reportsCall?.[1] as RequestInit | undefined)?.body ?? '{}')) as {
+      data?: { starts_at?: string; ends_at?: string };
+    };
+    const diffDays = (Date.parse(reportsBody.data?.ends_at ?? '') - Date.parse(reportsBody.data?.starts_at ?? '')) / 86_400_000;
+    expect(diffDays).toBe(90);
     expect(status?.nativeMetrics).toEqual({
       impressions: 1000,
       clicks: 25,
@@ -237,6 +243,10 @@ describe('deriveProviderDeliveryStatus', () => {
 
     expect(status?.state).toBe('delivering');
     expect(status?.previewUrl).toBe('https://fb.me/preview1');
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('date_preset=maximum'),
+      expect.any(Object)
+    );
     expect(status?.nativeMetrics).toMatchObject({
       impressions: 2000,
       clicks: 50,
@@ -282,5 +292,48 @@ describe('deriveProviderDeliveryStatus', () => {
       expect.objectContaining({ url: expect.stringContaining('/meta_set_1'), body: { status: 'ACTIVE' } }),
       expect.objectContaining({ url: expect.stringContaining('/meta_ad_1'), body: { status: 'ACTIVE' } }),
     ]);
+  });
+
+  it('uses Reddit campaign start_time for lifetime reports when available', async () => {
+    let reportStartsAt = '';
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/campaigns/cmp_life')) {
+        return new Response(
+          JSON.stringify({ data: { id: 'cmp_life', configured_status: 'ACTIVE', effective_status: 'ACTIVE', start_time: '2026-09-01T10:15:00Z' } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/ad_groups')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (url.endsWith('/ads')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (url.includes('/reports')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { data?: { starts_at?: string } };
+        reportStartsAt = parsed.data?.starts_at ?? '';
+        return new Response(JSON.stringify({ data: { metrics: [] } }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const resolver = new HubCampaignDeliveryResolver({
+      connections: {
+        issueAccessToken: async () => ({ accessToken: 'tok_1', accountId: 'acc_1' }),
+      } as never,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => new Date('2026-11-28T12:00:00Z'),
+    });
+
+    await resolver.resolve({
+      workspaceId: 'ws_1',
+      userId: 'u_1',
+      probaCampaignId: 'pc_life',
+      platform: 'reddit',
+      accountId: 'acc_1',
+      providerCampaignId: 'cmp_life',
+    });
+
+    expect(reportStartsAt).toBe('2026-09-01T10:00:00Z');
   });
 });
