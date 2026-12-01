@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import rateLimit from '@fastify/rate-limit';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AssetService } from '../assets/service.js';
@@ -58,6 +59,10 @@ export interface AssetRoutesOptions {
 }
 
 export async function assetRoutes(fastify: FastifyInstance, options: AssetRoutesOptions = {}) {
+  await fastify.register(rateLimit, {
+    max: 120,
+    timeWindow: '1 minute',
+  });
   const service = options.service ?? new AssetService();
   const workspaceId = options.workspaceId ?? config.audit.workspaceId;
 

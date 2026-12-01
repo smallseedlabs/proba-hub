@@ -2375,11 +2375,20 @@ export class CommandProcessor {
       mediaUrls.push({ kind: 'video', url: vidCandidate });
     }
     for (const m of mediaUrls) {
-      const provider = m.url.includes('fal.media') || m.url.includes('fal.run')
-        ? 'fal'
-        : m.url.includes('pexels.com')
-          ? 'pexels'
-          : 'landing_page';
+      const provider = (() => {
+        try {
+          const host = new URL(m.url).hostname.toLowerCase();
+          if (host === 'fal.media' || host.endsWith('.fal.media') || host === 'fal.run' || host.endsWith('.fal.run')) {
+            return 'fal';
+          }
+          if (host === 'pexels.com' || host.endsWith('.pexels.com')) {
+            return 'pexels';
+          }
+        } catch {
+          // Malformed URL falls back to landing_page
+        }
+        return 'landing_page';
+      })();
       try {
         await client.query('SAVEPOINT sp_creative_asset');
         await client.query(
