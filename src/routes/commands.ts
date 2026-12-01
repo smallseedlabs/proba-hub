@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import rateLimit from '@fastify/rate-limit';
 import {
   commandEnvelopeSchema,
   validateCommandPayload,
@@ -28,6 +29,10 @@ export interface CommandRoutesOptions {
 }
 
 export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoutesOptions) {
+  await fastify.register(rateLimit, {
+    max: 120,
+    timeWindow: '1 minute',
+  });
   const { processor } = opts;
 
   fastify.post<{ Body: unknown; Reply: CommandResult }>(
