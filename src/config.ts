@@ -17,6 +17,20 @@ export function workspaceIdForUser(userId: string, multiTenant = isMultiTenantEn
   return `ws_${userId}`;
 }
 
+/**
+ * Workspace the brain, context bridge and goal reservations use for this user.
+ * Multi-tenant: always the user's own `ws_<userId>`, so two tenants never share a workspace.
+ * Single-tenant: the one shared workspace (`fallback`).
+ */
+export function tenantWorkspaceId(userId: string, fallback: string = DEFAULT_WORKSPACE_ID, multiTenant = isMultiTenantEnabled()): string {
+  return multiTenant ? `ws_${userId}` : fallback;
+}
+
+/** Whether `workspaceId` is the workspace this user may act in (their own when multi-tenant). */
+export function workspaceAllowedForUser(workspaceId: string, userId: string, multiTenant = isMultiTenantEnabled()): boolean {
+  return multiTenant ? workspaceId === `ws_${userId}` : workspaceId === DEFAULT_WORKSPACE_ID;
+}
+
 loadEnv();
 
 function envBool(name: string, fallback: boolean): boolean {

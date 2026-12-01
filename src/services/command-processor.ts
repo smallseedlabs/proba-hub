@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { pool, transaction } from '../db/client.js';
 import { logger } from '../logger.js';
-import { DEFAULT_WORKSPACE_ID } from '../config.js';
+import { DEFAULT_WORKSPACE_ID, tenantWorkspaceId } from '../config.js';
 import { emitEpisodeSummaryAudit, type EpisodeSummaryInput } from '../analytics/service.js';
 import { reservePendingGoal } from './internal-reads.js';
 import { brainFailureEventExtra, brainFailureMessage, isTerminalBrainFailure } from './brain-failure.js';
@@ -348,7 +348,7 @@ export class CommandProcessor {
     // authorizes (user, goal) live over a separate connection, so the reservation is
     // committed first, before the processing transaction takes its own client.
     const pendingGoalId = envelope.type === 'create_goal' ? randomUUID() : undefined;
-    if (pendingGoalId) await reservePendingGoal({ goalId: pendingGoalId, userId, workspaceId: DEFAULT_WORKSPACE_ID });
+    if (pendingGoalId) await reservePendingGoal({ goalId: pendingGoalId, userId, workspaceId: tenantWorkspaceId(userId) });
     const result = await transaction((client) =>
       this.processInTransaction(client, userId, envelope, startedAt, pendingGoalId, opts)
     );

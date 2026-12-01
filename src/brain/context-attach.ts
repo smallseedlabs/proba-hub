@@ -9,7 +9,7 @@ import type {
   StepType,
 } from '@smallseedlabs/proba-protocol';
 import type { AssertionMinter } from '../auth/assertions/mint.js';
-import { config, DEFAULT_WORKSPACE_ID, type ContextBridgeOnFailure } from '../config.js';
+import { config, DEFAULT_WORKSPACE_ID, tenantWorkspaceId, type ContextBridgeOnFailure } from '../config.js';
 import { getAudit } from '../audit/service.js';
 import { currentTrace, type Span } from '../audit/trace.js';
 import { logger } from '../logger.js';
@@ -82,9 +82,11 @@ export async function buildContextPacket(
     throw new ContextClientError('rejected', 'Act-as assertion minting is not configured');
   }
 
+  // Multi-tenant: the user's own workspace, never the shared one.
+  const workspaceId = tenantWorkspaceId(input.scope.userId, runtime.workspaceId);
   const { token } = await runtime.minter.mint({
     userId: input.scope.userId,
-    workspaceId: runtime.workspaceId,
+    workspaceId,
     goalId,
     threadId,
     scopes: ['context:build'],
@@ -92,7 +94,7 @@ export async function buildContextPacket(
 
   const request: ContextRequest = {
     traceId,
-    workspaceId: runtime.workspaceId,
+    workspaceId,
     userId: input.scope.userId,
     goalId,
     threadId,
