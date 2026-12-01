@@ -8,6 +8,7 @@ import {
 } from '@smallseedlabs/proba-protocol';
 import type { AssertionMinter } from '../auth/assertions/mint.js';
 import type { GatewayTokenMinter } from '../auth/gateway-token.js';
+import { tenantWorkspaceId } from '../config.js';
 import { currentTrace } from '../audit/trace.js';
 import { logger } from '../logger.js';
 import { userSuppliedInputFromCommand } from '../research/user-input.js';
@@ -71,8 +72,8 @@ export class GatewayBrain extends BaseBrainPort implements BrainPort {
   }
 
   async process(command: CommandEnvelope, context: BrainContext): Promise<BrainOutput[]> {
-    const workspaceId = this.options.workspaceId;
     const userId = context.userId;
+    const workspaceId = tenantWorkspaceId(userId, this.options.workspaceId);
     const threadId = context.threadId ?? command.threadId;
     const goalId = context.pendingGoalId ?? context.goals?.[context.goals.length - 1]?.id;
     const token = await this.options.serviceTokens.mint({
@@ -238,7 +239,7 @@ export class GatewayBrain extends BaseBrainPort implements BrainPort {
   }
 
   async cancelActive(reason: GatewayAbortReason, context: { userId: string; threadId?: string }): Promise<void> {
-    const workspaceId = this.options.workspaceId;
+    const workspaceId = tenantWorkspaceId(context.userId, this.options.workspaceId);
     const rows = await this.options.store.listCancellable({ workspaceId, userId: context.userId });
     if (rows.length === 0) return;
     const token = await this.options.serviceTokens.mint({

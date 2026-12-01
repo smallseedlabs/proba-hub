@@ -1,5 +1,5 @@
 import { pool } from '../db/client.js';
-import { DEFAULT_WORKSPACE_ID } from '../config.js';
+import { workspaceAllowedForUser } from '../config.js';
 import { maskSecretsInText } from '../audit/redact.js';
 
 export interface GoalState {
@@ -50,7 +50,7 @@ export async function loadGoalState(params: {
   userId: string;
   workspaceId: string;
 }): Promise<GoalState | null> {
-  if (params.workspaceId !== DEFAULT_WORKSPACE_ID) return null;
+  if (!workspaceAllowedForUser(params.workspaceId, params.userId)) return null;
 
   const goalResult = await pool.query<{
     id: string;
@@ -164,7 +164,7 @@ export async function loadThreadMessages(params: {
   cursor?: string;
   limit: number;
 }): Promise<{ messages: ThreadMessage[]; nextCursor: string | null } | null> {
-  if (params.workspaceId !== DEFAULT_WORKSPACE_ID) return null;
+  if (!workspaceAllowedForUser(params.workspaceId, params.userId)) return null;
 
   const thread = await pool.query<{ id: string; userId: string }>(
     `SELECT t.id, t.user_id as "userId"
@@ -231,7 +231,7 @@ export async function authorizeActor(params: {
   workspaceId: string;
   goalId: string;
 }): Promise<AuthorizeResult> {
-  if (params.workspaceId !== DEFAULT_WORKSPACE_ID) {
+  if (!workspaceAllowedForUser(params.workspaceId, params.userId)) {
     return { allowed: false, reason: 'workspace_not_allowed' };
   }
   const user = await pool.query(`SELECT id FROM users WHERE id = $1`, [params.userId]);
