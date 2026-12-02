@@ -161,7 +161,7 @@ export async function authRoutes(fastify: FastifyInstance, opts: AuthRoutesOptio
 
       try {
         const identity = await verify(request.body.idToken);
-        if (!(await isEmailAllowed(identity.email))) {
+        if (identity.email && !(await isEmailAllowed(identity.email))) {
           failuresByIp.hit(ipKey);
           logger.info({ ip: request.ip, email: identity.email }, 'Sign-in blocked: email not whitelisted');
           await getAudit().emit({
