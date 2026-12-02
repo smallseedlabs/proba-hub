@@ -11,6 +11,8 @@ import { getAudit } from '../audit/service.js';
 import { auditAuthDenied } from '../audit/auth-denied.js';
 import { setTraceUser } from '../audit/trace.js';
 import type { PgQueryable } from '../audit/vendor/proba-audit/index.js';
+import { isEmailAllowed, roleForEmail } from '../services/user-access.js';
+import type { ProbaUserRole } from '../services/user-access.js';
 
 /** auth.sign_in (the request's root event) + auth.session_issued, in the session's own transaction. */
 async function issueAuditedSession(
@@ -49,7 +51,7 @@ export interface Workspace {
   name: string;
 }
 
-export type ProbaUserRole = 'operator' | 'instant_byo' | 'instant_managed';
+export type { ProbaUserRole } from '../services/user-access.js';
 
 /** Response of POST /v1/auth/session (the contract proba-web expects). */
 export interface SessionResponse {
@@ -96,37 +98,8 @@ export function workspacesForUser(user: Pick<User, 'id' | 'name'>): Workspace[] 
   return [{ id: workspaceIdForUser(user.id), name: trimmed ? `${trimmed}'s Workspace` : 'My Workspace' }];
 }
 
-function parseEmailSet(raw: string | undefined): Set<string> {
-  return new Set(
-    String(raw ?? '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean)
-  );
-}
-
-function isEmailAllowed(email: string | null | undefined): boolean {
-  const allowlist = parseEmailSet(process.env.HUB_ALLOWED_EMAILS);
-  if (allowlist.size === 0) return true;
-  if (!email) return false;
-  return allowlist.has(email.trim().toLowerCase());
-}
-
-function roleForEmail(email: string): ProbaUserRole {
-  const lower = email.trim().toLowerCase();
-  const operators = parseEmailSet(process.env.HUB_OPERATOR_EMAILS);
-  const managed = parseEmailSet(process.env.HUB_MANAGED_EMAILS);
-  if (operators.has(lower)) return 'operator';
-  if (managed.has(lower)) return 'instant_managed';
-  // If no role lists are configured (e.g. unit tests), default to operator for backwards compatibility.
-  if (operators.size === 0 && managed.size === 0 && parseEmailSet(process.env.HUB_ALLOWED_EMAILS).size === 0) {
-    return 'operator';
-  }
-  return 'instant_byo';
-}
-
-function toPublicUser(user: Pick<User, 'id' | 'email' | 'name'>) {
-  return { id: user.id, email: user.email, name: user.name, role: roleForEmail(user.email) };
+async function toPublicUser(user: Pick<User, 'id' | 'email' | 'name'>) {
+  return { id: user.id, email: user.email, name: user.name, role: await roleForEmail(user.email) };
 }
 
 function tooManyAttempts(reply: FastifyReply, retryAfter: number) {
@@ -188,7 +161,7 @@ export async function authRoutes(fastify: FastifyInstance, opts: AuthRoutesOptio
 
       try {
         const identity = await verify(request.body.idToken);
-        if (!isEmailAllowed(identity.email)) {
+        if (!(await isEmailAllowed(identity.email))) {
           failuresByIp.hit(ipKey);
           logger.info({ ip: request.ip, email: identity.email }, 'Sign-in blocked: email not whitelisted');
           await getAudit().emit({
@@ -213,7 +186,7 @@ export async function authRoutes(fastify: FastifyInstance, opts: AuthRoutesOptio
 
         const body: SessionResponse = {
           token: session.token,
-          user: toPublicUser(user),
+          user: await toPublicUser(user),
           workspaces: workspacesForUser(user),
           expiresAt: session.expiresAt.toISOString(),
         };
@@ -285,7 +258,7 @@ export async function authRoutes(fastify: FastifyInstance, opts: AuthRoutesOptio
   });
 
   fastify.get('/auth/me', { onRequest: [fastify.authenticate] }, async (request, reply) => {
-    return reply.send({ user: toPublicUser(request.user!), workspaces: workspacesForUser(request.user!) });
+    return reply.send({ user: await toPublicUser(request.user!), workspaces: workspacesForUser(request.user!) });
   });
 }
 
@@ -310,7 +283,7 @@ export async function devAuthRoutes(fastify: FastifyInstance) {
     },
     async (request, reply) => {
       const { email, name = 'Dev User' } = request.body;
-      if (!isEmailAllowed(email)) {
+      if (!(await isEmailAllowed(email))) {
         return reply.code(403).send({
           error: 'access_not_enabled',
           message: 'Your email is authenticated, but pilot access is not enabled for this account yet.',
@@ -337,7 +310,7 @@ export async function devAuthRoutes(fastify: FastifyInstance) {
 
       reply.send({
         token: session.token,
-        user: toPublicUser(user),
+        user: await toPublicUser(user),
       });
     }
   );

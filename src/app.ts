@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { createServer } from './server.js';
 import { config, type BrainProviderKind } from './config.js';
 import { authRoutes, devAuthRoutes } from './routes/auth.js';
+import { adminAccessRoutes } from './routes/admin-access.js';
 import { createFirebaseTokenVerifier, type FirebaseTokenVerifier } from './auth/firebase.js';
 import { logger } from './logger.js';
 import { commandRoutes } from './routes/commands.js';
@@ -33,6 +34,7 @@ import { createAssertionRuntime, type ContextBridgeHubAuth } from './auth/assert
 import type { ContextClient } from './brain/context-client.js';
 import { createContextClient } from './brain/http-context-client.js';
 import { assertContextBridgeProductionGuards, assertGatewayGuards } from './brain/context-bridge-guards.js';
+import { seedUserAccessFromEnvIfEmpty } from './services/user-access.js';
 
 export { assertContextBridgeProductionGuards, assertGatewayGuards } from './brain/context-bridge-guards.js';
 
@@ -163,6 +165,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   if (!firebaseVerifier && !config.isTest) {
     logger.warn('FIREBASE_PROJECT_ID is not set: sign-in (POST /v1/auth/session) is disabled');
   }
+  await fastify.register(adminAccessRoutes, { prefix: '/v1' });
   await fastify.register(authRoutes, {
     prefix: '/v1',
     firebaseVerifier,
@@ -277,5 +280,6 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     });
   }
 
+  await seedUserAccessFromEnvIfEmpty();
   return fastify;
 }
