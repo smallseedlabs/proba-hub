@@ -21,6 +21,7 @@ import {
 } from '../auth/approval-token.js';
 import { config } from '../config.js';
 import { enqueueGoalPlan } from '../analytics/goal-planner-queue.js';
+import { managedMayNotUseControlled, roleForEmail } from '../services/user-access.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -231,6 +232,15 @@ export async function commandRoutes(fastify: FastifyInstance, opts: CommandRoute
             });
           }
         }
+      }
+
+      const role = await roleForEmail(request.user!.email);
+      if (managedMayNotUseControlled(role, envelope.type, oneClick)) {
+        return reply.code(403).send({
+          status: 'rejected',
+          clientMsgId: envelope.clientMsgId,
+          reason: 'mode_not_allowed',
+        });
       }
 
       // Accept: the new thread (if any), command.received and command.accepted

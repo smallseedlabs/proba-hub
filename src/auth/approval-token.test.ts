@@ -72,6 +72,10 @@ function createInMemoryApprovalDb(asks: Array<{ id: string; user_id: string; ask
       if (sql.includes('SELECT id FROM threads')) {
         return { rows: [{ id: params[0] }], rowCount: 1 };
       }
+      if (sql.includes('user_access')) {
+        if (sql.includes('count(*)')) return { rows: [{ n: '0' }], rowCount: 1 };
+        return { rows: [], rowCount: 0 };
+      }
       throw new Error(`Unexpected SQL in test: ${sql}`);
     }) as Queryable['query'],
   };

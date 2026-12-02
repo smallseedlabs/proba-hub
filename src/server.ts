@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { logger } from './logger.js';
 import { pool } from './db/client.js';
 import type { User } from './types.js';
+import { isEmailAllowed } from './services/user-access.js';
 import { hashToken } from './auth/tokens.js';
 import { TRACE_HEADER, currentTrace, newTraceContext, runWithTrace, setTraceUser } from './audit/trace.js';
 import { auditAuthDenied } from './audit/auth-denied.js';
@@ -139,6 +140,10 @@ export async function createServer(): Promise<FastifyInstance> {
 
       request.sessionTokenHash = tokenHash;
       request.user = result.rows[0];
+      if (!(await isEmailAllowed(request.user.email))) {
+        await auditAuthDenied(request, 'not_allowed');
+        return reply.code(403).send({ error: 'not_allowed', message: 'Access for this account has been revoked.' });
+      }
       setTraceUser(request.user.id);
     } catch (err) {
       await auditAuthDenied(request, 'invalid_token');

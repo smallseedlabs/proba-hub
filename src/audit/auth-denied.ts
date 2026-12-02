@@ -5,7 +5,7 @@ import { getAudit } from './service.js';
 /** One throttled auth.denied event per client and reason per minute; the rest is counted. */
 const throttle = createThrottle({ windowMs: 60_000 });
 
-export type AuthDeniedReason = 'missing_token' | 'invalid_token' | 'rate_limited';
+export type AuthDeniedReason = 'missing_token' | 'invalid_token' | 'rate_limited' | 'not_allowed';
 
 /**
  * Record a rejected request on an authenticated route. Throttled per client and
