@@ -102,3 +102,26 @@ describe('plan grounding is kept for the card', () => {
     expect(d.plan).toMatchObject({ confidence: 'low', evidence: [{ decision: 'platforms', source: 'research', ref: 'f1', note: 'n' }] });
   });
 });
+
+describe('whole evidence titles and per-platform copy', () => {
+  it('keeps an evidence title longer than 40 characters whole (no mid-word cut)', () => {
+    const decision = 'Claim-free, problem-first copy instead of invented metrics';
+    const d = draftFromParameters({
+      headline: 'h', body: 'b', landingPageUrl: 'https://x.test/r',
+      plan: { platform: 'meta', successMetric: 'clicks', reasons: {}, evidence: [{ decision, source: 'research', ref: 'f1', note: 'A note that is well over two hundred characters. '.repeat(9) }] },
+    })!;
+    expect(d.plan?.evidence?.[0]?.decision).toBe(decision);
+    const note = d.plan?.evidence?.[0]?.note ?? '';
+    expect(note.endsWith('…')).toBe(true);
+    expect(note.slice(0, -1)).toMatch(/\.$|\w$/);
+    expect(note.length).toBeLessThanOrEqual(301);
+  });
+
+  it('carries variants and the CTA from the draft into the saved creative, and the answer keeps both', () => {
+    const variants = [{ platform: 'reddit', headline: 'Why AI pilots stall', body: 'Ops teams: what happens after the demo?', ctaType: 'LEARN_MORE' }];
+    const d = draftFromParameters({ ...params, ctaType: 'SIGN_UP', variants })!;
+    expect(d.variants).toEqual(variants);
+    expect(creativeFromDraftAnswer(d, undefined)).toMatchObject({ ok: true, creative: { type: 'TEXT', ctaType: 'SIGN_UP', variants } });
+    expect(draftFromParameters({ ...params, variants: [{ platform: 'tiktok', headline: 'h', body: 'b' }] })).toBeUndefined();
+  });
+});

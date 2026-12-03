@@ -6,7 +6,18 @@
  */
 
 import type { ApprovedCreative } from '../brain/gateway-client.js';
-import { parseApprovedCreative } from './creative.js';
+import type { ApprovedCreativeVariant } from '../brain/gateway-client.js';
+import { parseApprovedCreative, parseCreativeVariants } from './creative.js';
+
+/** Clip at a word boundary with an ellipsis; never mid-word. Titles are written whole upstream, this is only a safety net. */
+export function clipWhole(text: string, max: number): string {
+  const t = text.trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max);
+  const sp = cut.lastIndexOf(' ');
+  const base = (sp >= Math.min(24, Math.floor(max / 2)) ? cut.slice(0, sp) : cut).replace(/[,:;.-]+$/u, '').trimEnd();
+  return `${base}…`;
+}
 
 export const CREATIVE_DRAFT_VERB = 'creative.draft_post';
 
@@ -18,6 +29,8 @@ export interface CreativeDraft {
   /** Validated image from the operator's landing page (accepted img-* research source). */
   imageUrl?: string;
   ctaType?: string;
+  /** Platform-native copy for the other platforms in the plan (headline/body above is plan.platform's). */
+  variants?: ApprovedCreativeVariant[];
   rationale?: string;
   claims: Array<{ text: string; findingId: string }>;
   researchArtifactId?: string;
@@ -83,7 +96,7 @@ function planFrom(raw: unknown): DraftPlan | undefined {
   const platform: DraftPlan['platform'] =
     typeof raw.platform === 'string' && raw.platform.trim().toLowerCase() === 'meta' ? 'meta' : 'reddit';
   const reasons: Record<string, string> = {};
-  if (isRecord(raw.reasons)) for (const [k, v] of Object.entries(raw.reasons).slice(0, 12)) if (typeof v === 'string') reasons[k.slice(0, 40)] = v.slice(0, 600);
+  if (isRecord(raw.reasons)) for (const [k, v] of Object.entries(raw.reasons).slice(0, 12)) if (typeof v === 'string') reasons[k.slice(0, 40)] = clipWhole(v, 600);
   const target = typeof raw.successTarget === 'number' && Number.isFinite(raw.successTarget) && raw.successTarget > 0 ? raw.successTarget : undefined;
   const days = typeof raw.durationDays === 'number' && Number.isInteger(raw.durationDays) && raw.durationDays >= 1 && raw.durationDays <= 90 ? raw.durationDays : undefined;
   const daily = typeof raw.dailyBudget === 'number' && Number.isFinite(raw.dailyBudget) && raw.dailyBudget > 0 ? raw.dailyBudget : undefined;
@@ -108,7 +121,7 @@ function evidenceFrom(raw: unknown): DraftPlan['evidence'] | undefined {
   for (const e of raw.slice(0, 12)) {
     if (!isRecord(e) || typeof e.decision !== 'string' || typeof e.ref !== 'string') continue;
     if (e.source !== 'example' && e.source !== 'research' && e.source !== 'metrics') continue;
-    out.push({ decision: e.decision.slice(0, 40), source: e.source, ref: e.ref.slice(0, 120), ...(typeof e.note === 'string' ? { note: e.note.slice(0, 200) } : {}) });
+    out.push({ decision: clipWhole(e.decision, 120), source: e.source, ref: e.ref.slice(0, 120), ...(typeof e.note === 'string' ? { note: clipWhole(e.note, 300) } : {}) });
   }
   return out.length ? out : undefined;
 }
@@ -135,10 +148,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The checked draft from a gateway tool_call output; undefined when it is not a well-formed draft. */
 export function draftFromParameters(parameters: unknown): CreativeDraft | undefined {
   if (!isRecord(parameters)) return undefined;
-  const { headline, body, landingPageUrl, imageUrl, ctaType, rationale, claims, researchArtifactId, researchVersion, targeting, plan } = parameters;
+  const { headline, body, landingPageUrl, imageUrl, ctaType, variants: rawVariants, rationale, claims, researchArtifactId, researchVersion, targeting, plan } = parameters;
   if (typeof headline !== 'string' || typeof body !== 'string' || typeof landingPageUrl !== 'string') return undefined;
   const parsed = parseApprovedCreative({ type: 'TEXT', headline, body });
   if (!parsed.ok) return undefined;
+  const variants = parseCreativeVariants(rawVariants);
+  if (!variants.ok) return undefined;
   let validatedImageUrl: string | undefined;
   if (typeof imageUrl === 'string' && imageUrl.trim()) {
     const imgParsed = parseApprovedCreative({ type: 'IMAGE', headline, body, mediaUrl: imageUrl });
@@ -158,6 +173,7 @@ export function draftFromParameters(parameters: unknown): CreativeDraft | undefi
     landingPageUrl,
     ...(validatedImageUrl ? { imageUrl: validatedImageUrl } : {}),
     ...(typeof ctaType === 'string' && ctaType.trim() ? { ctaType: ctaType.trim().slice(0, 64) } : {}),
+    ...(variants.variants.length > 0 ? { variants: variants.variants } : {}),
     ...(typeof rationale === 'string' && rationale.trim() ? { rationale: rationale.trim().slice(0, 1000) } : {}),
     claims: cleanClaims,
     ...(typeof researchArtifactId === 'string' ? { researchArtifactId: researchArtifactId.slice(0, 64) } : {}),
@@ -227,8 +243,9 @@ export function creativeFromDraftAnswer(
         body,
         mediaUrl,
         ...(cta ? { callToAction: cta } : {}),
+        ...(draft.variants?.length ? { variants: draft.variants } : {}),
       })
-    : parseApprovedCreative({ type: 'TEXT', headline, body });
+    : parseApprovedCreative({ type: 'TEXT', headline, body, ...(cta ? { ctaType: cta } : {}), ...(draft.variants?.length ? { variants: draft.variants } : {}) });
   if (!parsed.ok) return parsed;
   const p = parsed.creative as { headline: string; body?: string };
   const edited =
