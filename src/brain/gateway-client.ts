@@ -10,9 +10,17 @@ export type GatewayRunStatus =
   | 'ambiguous'
   | 'blocked';
 
+/** Copy approved for one platform; used instead of the main copy when the campaign is created on that platform. */
+export interface ApprovedCreativeVariant {
+  platform: 'meta' | 'reddit';
+  headline: string;
+  body: string;
+  ctaType?: string;
+}
+
 export type ApprovedCreative =
-  | { type: 'TEXT'; headline: string; body: string }
-  | { type: 'IMAGE'; headline: string; body?: string; mediaUrl: string; callToAction?: string };
+  | { type: 'TEXT'; headline: string; body: string; ctaType?: string; variants?: ApprovedCreativeVariant[] }
+  | { type: 'IMAGE'; headline: string; body?: string; mediaUrl: string; callToAction?: string; variants?: ApprovedCreativeVariant[] };
 
 export interface GatewayRunSnapshot {
   runId: string;

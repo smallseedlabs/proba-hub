@@ -185,6 +185,7 @@ function decorateCreativeDraftAsk(envelope: DraftAskEnvelope, draft: CreativeDra
           claims: draft.claims,
           landingPageUrl: draft.landingPageUrl,
           ...(draft.ctaType ? { ctaType: draft.ctaType } : {}),
+          ...(draft.variants?.length ? { variants: draft.variants } : {}),
         },
         ...(draft.targeting ? { targeting: draft.targeting } : {}),
         ...(draft.plan ? { plan: draft.plan } : {}),
