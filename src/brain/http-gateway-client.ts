@@ -38,6 +38,9 @@ export class DisabledGatewayClient implements GatewayClient {
   }
 }
 
+/** Above the gateway's 180s run deadline, so the gateway's own deadline result reaches the hub before the hub gives up. */
+export const DEFAULT_GATEWAY_TIMEOUT_MS = 210_000;
+
 export class HttpGatewayClient implements GatewayClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
@@ -45,7 +48,7 @@ export class HttpGatewayClient implements GatewayClient {
 
   constructor(options: HttpGatewayClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
-    this.timeoutMs = options.timeoutMs ?? 90_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 

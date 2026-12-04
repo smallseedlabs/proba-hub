@@ -19,6 +19,11 @@ describe('gateway config', () => {
     expect(config.gateway.tokenTtlSeconds).toBe(120);
   });
 
+  it('keeps the client timeout above the gateway 180s run deadline', async () => {
+    const config = await loadConfig({ GATEWAY_URL: 'http://127.0.0.1:3700', GATEWAY_TIMEOUT_MS: '' });
+    expect(config.gateway.timeoutMs).toBeGreaterThan(180_000);
+  });
+
   it('stays disabled when URL is empty', async () => {
     const config = await loadConfig({ GATEWAY_URL: '', GATEWAY_ENABLED: '' });
     expect(config.gateway.enabled).toBe(false);
