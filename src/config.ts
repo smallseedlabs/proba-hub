@@ -261,7 +261,7 @@ export const config = {
   gateway: {
     enabled: envGatewayEnabled(),
     url: (process.env.GATEWAY_URL || '').trim().replace(/\/+$/, ''),
-    timeoutMs: envInt('GATEWAY_TIMEOUT_MS', 90_000),
+    timeoutMs: envInt('GATEWAY_TIMEOUT_MS', 210_000),
     /** PKCS#8 PEM for Hub→gateway service tokens (iss=proba-hub, aud=proba-gateway, sub=hub). */
     servicePrivateKeyFile: (process.env.HUB_GATEWAY_PRIVATE_KEY_FILE || '').trim(),
     serviceKeyId: (process.env.HUB_GATEWAY_KEY_ID || 'hub-gw-1').trim(),
