@@ -157,6 +157,8 @@ export interface AnalyticsServiceOptions {
   reviewBounds?: ReviewBounds;
   /** Optional resolver for live provider delivery & moderation status per campaign. */
   delivery?: CampaignDeliveryResolver | null;
+  /** Optional callback to notify the user thread when rebalanceGoal executes or proposes changes. */
+  onRebalanceCompleted?: (info: { userId: string; threadId: string; goalId: string; summary: string }) => Promise<void>;
   audit: HubAudit;
   now?: () => Date;
   /**
@@ -1085,6 +1087,21 @@ export class AnalyticsService {
       },
       { bestEffort: true }
     );
+    if (results.length > 0 && goal.thread_id && this.options.onRebalanceCompleted) {
+      const moveSummary = results
+        .map((m) =>
+          m.kind === 'set_budget'
+            ? `${m.platform}: ${m.from} -> ${m.to}/day (${m.status})`
+            : m.kind === 'expand'
+              ? `${m.platform}: expand ${m.dailyBudget}/day (${m.status})`
+              : `${m.platform}: ${m.kind} (${m.status})`
+        )
+        .join('; ');
+      const summary = `Rebalance update (${oneClick ? 'applied' : 'proposed'}): ${moveSummary}. Reason: ${planned.reason}`;
+      await this.options.onRebalanceCompleted({ userId, threadId: goal.thread_id, goalId, summary }).catch((err) => {
+        logger.warn({ err, goalId }, 'rebalance notification failed');
+      });
+    }
     return { mode: oneClick ? 'one_click' : 'approval', ceiling, reason: planned.reason, moves: results };
   }
 

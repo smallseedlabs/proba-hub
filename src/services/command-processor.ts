@@ -201,7 +201,13 @@ const PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', reddit: 'Reddit',
  * The card that creates the campaign: say what it spends, where people land and that it is created
  * PAUSED, with the args the web needs (toolName, dailyBudget, currency, landingPageUrl, platform).
  */
-function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unknown>, now: Date): void {
+function decorateLaunchAsk(
+  envelope: DraftAskEnvelope,
+  args: Record<string, unknown>,
+  now: Date,
+  savedCreative?: Record<string, unknown> | null,
+  rebalanceSummary?: string | null
+): void {
   const daily = typeof args.dailyBudget === 'number' ? args.dailyBudget : undefined;
   const currency = typeof args.currency === 'string' ? args.currency.toUpperCase() : undefined;
   const lifetime =
@@ -222,6 +228,8 @@ function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unkn
     'Nothing delivers or spends until you activate it.';
   envelope.payload.title = title;
   envelope.payload.description = description;
+  const argCreative = args.creative && typeof args.creative === 'object' ? (args.creative as Record<string, unknown>) : undefined;
+  const effectiveCreative = savedCreative ?? argCreative;
   if (envelope.ui) {
     envelope.ui = {
       component: 'approval_card',
@@ -240,6 +248,8 @@ function decorateLaunchAsk(envelope: DraftAskEnvelope, args: Record<string, unkn
         endDate,
         runDays,
         createsPaused: true,
+        ...(effectiveCreative ? { creative: effectiveCreative } : {}),
+        ...(rebalanceSummary ? { rebalanceSummary, isRetryLaunch: true } : {}),
         ...(args.targeting && typeof args.targeting === 'object' ? { targeting: args.targeting } : {}),
         ...(typeof args.name === 'string' ? { campaignName: args.name } : {}),
       },
@@ -1575,7 +1585,34 @@ export class CommandProcessor {
       if (expectedLandingPageUrl && canonicalLandingUrl(url) !== canonicalLandingUrl(expectedLandingPageUrl)) {
         throw new Error('ads.create_campaign landing URL does not match the operator-entered URL');
       }
-      decorateLaunchAsk(eventEnvelope as unknown as DraftAskEnvelope, createArgs, this.now());
+      const goalRows = threadId
+        ? (
+            await client.query<{ id: string; approved_creative: unknown }>(
+              'SELECT id, approved_creative FROM goals WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1',
+              [threadId]
+            )
+          ).rows
+        : [];
+      const goalForCreative = goalRows[0] ?? null;
+      const savedCreative =
+        goalForCreative?.approved_creative && typeof goalForCreative.approved_creative === 'object'
+          ? (goalForCreative.approved_creative as Record<string, unknown>)
+          : null;
+      const failedCount = goalForCreative?.id
+        ? Number(
+            (
+              await client.query<{ cnt: number }>(
+                `SELECT count(*)::int AS cnt FROM launch_grants WHERE goal_id = $1 AND user_id = $2 AND status = 'failed'`,
+                [goalForCreative.id, userId]
+              )
+            ).rows[0]?.cnt ?? 0
+          )
+        : 0;
+      const rebalanceSummary =
+        failedCount > 0 && typeof createArgs.dailyBudget === 'number'
+          ? `Adjusted after launch failure: ${String(createArgs.platform ?? 'campaign')} ${String(createArgs.currency ?? '')} ${createArgs.dailyBudget}/day${typeof createArgs.lifetimeBudget === 'number' ? ` (${createArgs.lifetimeBudget} total)` : ''}.`
+          : null;
+      decorateLaunchAsk(eventEnvelope as unknown as DraftAskEnvelope, createArgs, this.now(), savedCreative, rebalanceSummary);
     }
     
     let uiPayloadId: string | undefined;
@@ -1953,8 +1990,100 @@ export class CommandProcessor {
     }
 
     const threadId = input.threadId ?? budgetInfo.threadId;
+    let failedAttempts = 0;
+    try {
+      const { rows } = await pool.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM launch_grants WHERE goal_id = $1 AND user_id = $2 AND status = 'failed'`,
+        [input.goalId, input.userId]
+      );
+      failedAttempts = Number(rows[0]?.cnt ?? 0);
+    } catch {
+      failedAttempts = 0;
+    }
+    const cleanErr = input.errorMessage.replace(/\s+/g, ' ').trim().slice(0, 220);
+
     let outcome: 'success' | 'failure' = 'success';
-    if (threadId) {
+    if (threadId && failedAttempts >= 2) {
+      // Multiple launch/rebalance attempts have failed: ask the operator for permission before running another background rebalance.
+      const askId = randomUUID();
+      const title = `Multiple changes failed on ${input.platform} — run background rebalance?`;
+      const description = `Latest error: ${cleanErr}. ${failedAttempts} launch/rebalance attempts have failed so far. Approve to let Proba rebalance in the background, or keep paused to review manually.`;
+      await transaction(async (client) => {
+        await this.postSystemNote(
+          client,
+          input.userId,
+          threadId,
+          `Launch issue on ${input.platform}: ${cleanErr}. Multiple adjustments have failed — awaiting your permission to run a background rebalance.`
+        );
+        const seq = await this.getNextSeq(client, input.userId);
+        const askPayload = {
+          askId,
+          askType: 'rebalance_permission',
+          title,
+          description,
+          options: [
+            { label: 'Run background rebalance', value: 'approve' },
+            { label: 'Keep paused & review', value: 'reject' },
+          ],
+          context: {
+            goalId: input.goalId,
+            platform: input.platform,
+            failedAttempts,
+            errorMessage: cleanErr,
+            executionFeedback: {
+              kind: 'handle_execution_feedback',
+              goalId: input.goalId,
+              platform: input.platform,
+              errorCode: 'provider_refused',
+              minRequired: extracted?.minDailyBudget ?? null,
+              remainingGoalTotal: budgetInfo.remainingGoalTotal,
+              currency,
+            },
+          },
+        };
+        const uiResult = await client.query<{ id: string }>(
+          'INSERT INTO ui_payloads (component, version, props, actions) VALUES ($1, $2, $3, $4) RETURNING id',
+          [
+            'approval_card',
+            '1.0',
+            toJsonb({
+              askId,
+              askType: 'rebalance_permission',
+              rebalancePermission: true,
+              title,
+              description,
+              platform: input.platform,
+              failedAttempts,
+              errorMessage: cleanErr,
+            }),
+            toJsonb([
+              { id: 'approve', label: 'Run background rebalance', style: 'primary' },
+              { id: 'reject', label: 'Keep paused & review', style: 'secondary' },
+            ]),
+          ]
+        );
+        const ev = await client.query<Event>(
+          `INSERT INTO events (user_id, seq, type, thread_id, payload, ui_payload_id, fallback_text)
+           VALUES ($1, $2, 'ask', $3, $4, $5, $6)
+           RETURNING id, user_id as "userId", seq, type, thread_id as "threadId",
+                     payload, ui_payload_id as "uiPayloadId", fallback_text as "fallbackText",
+                     created_at as "createdAt"`,
+          [input.userId, seq, threadId, toJsonb(askPayload), uiResult.rows[0]!.id, title]
+        );
+        await this.addToOutbox(client, input.userId, ev.rows[0]!.id);
+        await this.createAsk(client, threadId, askPayload);
+      });
+      void kickOutboxRelay();
+    } else if (threadId) {
+      await transaction(async (client) => {
+        await this.postSystemNote(
+          client,
+          input.userId,
+          threadId,
+          `Launch issue on ${input.platform}: ${cleanErr}. Fixing this in the background by rebalancing your plan — you'll see a card with what changed.`
+        );
+      });
+      void kickOutboxRelay();
       const minClause = extracted ? ` Platform minimum: ${currency} ${extracted.minDailyBudget}/day.` : '';
       const remClause =
         budgetInfo.remainingGoalTotal !== null
@@ -2745,6 +2874,21 @@ export class CommandProcessor {
         threadId,
         `Created (${platform}) paused: auto-activation did not complete (${reason}). Nothing is spending.`
       );
+    });
+    void kickOutboxRelay();
+  }
+
+  /**
+   * Broadcast a live SSE notification + goal update describing what changed during background rebalancing.
+   */
+  async notifyRebalanceCompleted(userId: string, threadId: string, goalId: string, summary: string): Promise<void> {
+    await transaction(async (client) => {
+      const { rows } = await client.query<GoalRow>('SELECT * FROM goals WHERE id = $1 AND user_id = $2', [goalId, userId]);
+      const goal = rows[0];
+      if (goal) {
+        await this.emitGoalUpdated(client, userId, threadId, goal, {}, 'updated');
+      }
+      await this.postSystemNote(client, userId, threadId, summary);
     });
     void kickOutboxRelay();
   }
