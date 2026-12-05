@@ -555,7 +555,7 @@ export class AnalyticsService {
 
     const request: GatewayRunRequest = {
       traceId: randomUUID(),
-      workspaceId: this.workspaceId,
+      workspaceId: campaign.workspaceId || this.workspaceId,
       userId,
       goalId: campaign.goalId,
       threadId: campaign.threadId,
@@ -796,12 +796,14 @@ export class AnalyticsService {
     if ('rejected' in locked) return this.getProposal(userId, proposalId);
 
     const { proposal, actionKey } = locked;
+    const campaign = await this.getCampaign(userId, proposal.probaCampaignId).catch(() => undefined);
+    const goalInfo = await this.goalOf(proposalId);
     const request: GatewayRunRequest = {
       traceId: randomUUID(),
-      workspaceId: this.workspaceId,
+      workspaceId: campaign?.workspaceId || this.workspaceId,
       userId,
-      goalId: (await this.goalOf(proposalId)).goalId,
-      threadId: (await this.goalOf(proposalId)).threadId,
+      goalId: goalInfo.goalId,
+      threadId: goalInfo.threadId,
       stepId: proposalId,
       stepType: 'handle_approval',
       idempotencyKey: actionKey,
@@ -1372,7 +1374,7 @@ export class AnalyticsService {
 
     const request: GatewayRunRequest = {
       traceId: randomUUID(),
-      workspaceId: this.workspaceId,
+      workspaceId: campaign.workspaceId || this.workspaceId,
       userId,
       goalId: campaign.goalId,
       threadId: campaign.threadId,
@@ -2181,8 +2183,9 @@ export class AnalyticsService {
   // ---------------------------------------------------------------- helpers
 
   private async callGateway(request: GatewayRunRequest, campaign?: AnalyticsCampaign): Promise<GatewayRunSnapshot> {
+    const wsId = campaign?.workspaceId || request.workspaceId || this.workspaceId;
     const token = await this.options.serviceTokens.mint({
-      workspaceId: this.workspaceId,
+      workspaceId: wsId,
       ttlSeconds: this.options.tokenTtlSeconds,
     });
     const goalId = request.goalId ?? campaign?.goalId;
@@ -2190,7 +2193,7 @@ export class AnalyticsService {
     if (this.options.assertions && goalId && threadId) {
       const { token: actAs } = await this.options.assertions.mint({
         userId: request.userId,
-        workspaceId: this.workspaceId,
+        workspaceId: wsId,
         goalId,
         threadId,
         scopes: ['context:build'],
