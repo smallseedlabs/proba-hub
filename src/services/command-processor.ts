@@ -2673,6 +2673,25 @@ export class CommandProcessor {
     return event;
   }
 
+  /**
+   * Broadcast a live SSE status update + system note after a newly created campaign is auto-activated.
+   */
+  async notifyCampaignActivated(userId: string, threadId: string, goalId: string, platform: string): Promise<void> {
+    await transaction(async (client) => {
+      const { rows } = await client.query<GoalRow>('SELECT * FROM goals WHERE id = $1 AND user_id = $2', [goalId, userId]);
+      const goal = rows[0];
+      if (goal) {
+        await this.emitGoalUpdated(client, userId, threadId, goal, { status: 'active' }, 'updated');
+      }
+      await this.postSystemNote(
+        client,
+        userId,
+        threadId,
+        `Launched (${platform}): campaign created and activated within your approved limits. You can pause it any time.`
+      );
+    });
+  }
+
   /** answer_ask payloads from clients omit askType; add it from the stored ask. */
   private async withAskType(client: PoolClient, envelope: CommandEnvelope): Promise<CommandEnvelope> {
     const payload = envelope.payload as unknown as Record<string, unknown>;

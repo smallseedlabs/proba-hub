@@ -5,6 +5,7 @@ import { createAssertionMinter } from '../auth/assertions/mint.js';
 import { createGatewayTokenMinter } from '../auth/gateway-token.js';
 import { getAudit } from '../audit/service.js';
 import { pool } from '../db/client.js';
+import { logger } from '../logger.js';
 import type { BrainPort } from '../types.js';
 import { MockBrain } from './mock-brain.js';
 import { DeepSeekBrain } from './deepseek-brain.js';
@@ -18,6 +19,14 @@ export interface CreateBrainOptions {
   provider?: BrainProviderKind;
   /** Scripted scenario, used by the `mock` provider. Defaults to config.brain.scenario. */
   scenario?: string;
+  /** Called after a deliverable campaign is persisted to analytics_campaigns. */
+  onDeliverableCampaignCreated?: (info: {
+    userId: string;
+    goalId: string;
+    threadId: string;
+    probaCampaignId: string;
+    platform: string;
+  }) => Promise<void>;
 }
 
 /** The brain behind the BrainPort for the configured provider. `mock` is the default. */
@@ -131,6 +140,11 @@ export async function createRuntimeBrain(options: CreateBrainOptions = {}): Prom
            updated_at = NOW()`,
         [workspaceId, userId, probaCampaignId, campaignName, goalId, threadId, platform, accountId, providerCampaignId, dailyBudget, currency]
       );
+      if (outcome.deliverableAd === true && providerCampaignId && options.onDeliverableCampaignCreated) {
+        await options.onDeliverableCampaignCreated({ userId, goalId, threadId, probaCampaignId, platform }).catch((err) => {
+          logger.warn({ err, goalId, probaCampaignId, platform }, 'auto-activation after campaign creation failed');
+        });
+      }
     },
   });
 }
