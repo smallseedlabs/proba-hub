@@ -64,6 +64,7 @@ export class AnalyticsError extends Error {
 }
 
 export interface AnalyticsCampaign {
+  workspaceId?: string | null;
   probaCampaignId: string;
   campaignName: string | null;
   goalId: string;
@@ -187,6 +188,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function campaignRow(row: Record<string, unknown>): AnalyticsCampaign {
   return {
+    workspaceId: typeof row.workspace_id === 'string' && row.workspace_id.trim() ? row.workspace_id.trim() : null,
     probaCampaignId: String(row.proba_campaign_id),
     campaignName: typeof row.campaign_name === 'string' && row.campaign_name.trim() ? row.campaign_name.trim() : null,
     goalId: String(row.goal_id),
@@ -541,7 +543,7 @@ export class AnalyticsService {
     const deliveryStatus = this.options.delivery
       ? await this.options.delivery
           .resolve({
-            workspaceId: this.workspaceId,
+            workspaceId: campaign.workspaceId || this.workspaceId,
             userId,
             probaCampaignId: campaign.probaCampaignId,
             platform: campaign.platform,
@@ -938,7 +940,7 @@ export class AnalyticsService {
     for (const c of campaigns) {
       const delivery = this.options.delivery
         ? await this.options.delivery
-            .resolve({ workspaceId: this.workspaceId, userId, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
+            .resolve({ workspaceId: c.workspaceId || this.workspaceId, userId, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
             .catch(() => null)
         : null;
       const summaryMetrics = metricTotalsOf(await this.latestCompletedSummary(userId, c.probaCampaignId));
@@ -1324,7 +1326,7 @@ export class AnalyticsService {
     const deliveryStatus = this.options.delivery
       ? await this.options.delivery
           .resolve({
-            workspaceId: this.workspaceId,
+            workspaceId: campaign.workspaceId || this.workspaceId,
             userId,
             probaCampaignId: campaign.probaCampaignId,
             platform: campaign.platform,
@@ -1346,7 +1348,7 @@ export class AnalyticsService {
         const sibDelivery = this.options.delivery
           ? await this.options.delivery
               .resolve({
-                workspaceId: this.workspaceId,
+                workspaceId: sib.workspaceId || this.workspaceId,
                 userId,
                 probaCampaignId: sib.probaCampaignId,
                 platform: sib.platform,
@@ -1656,7 +1658,7 @@ export class AnalyticsService {
         this.options.delivery
           ? this.options.delivery
               .resolve({
-                workspaceId: this.workspaceId,
+                workspaceId: c.workspaceId || this.workspaceId,
                 userId,
                 probaCampaignId: c.probaCampaignId,
                 platform: c.platform,
@@ -1993,7 +1995,7 @@ export class AnalyticsService {
     let failed = 0;
     for (const c of campaigns) {
       const res = await pauseFn({
-        workspaceId: this.workspaceId,
+        workspaceId: c.workspaceId || this.workspaceId,
         userId,
         probaCampaignId: c.probaCampaignId,
         platform: c.platform,
@@ -2096,7 +2098,7 @@ export class AnalyticsService {
       let others = 0;
       for (const o of (await this.listCampaigns(userId)).filter((k) => k.goalId === c.goalId && k.probaCampaignId !== c.probaCampaignId)) {
         const st = await this.options.delivery
-          .resolve({ workspaceId: this.workspaceId, userId, probaCampaignId: o.probaCampaignId, platform: o.platform, accountId: o.accountId, providerCampaignId: o.providerCampaignId })
+          .resolve({ workspaceId: o.workspaceId || this.workspaceId, userId, probaCampaignId: o.probaCampaignId, platform: o.platform, accountId: o.accountId, providerCampaignId: o.providerCampaignId })
           .catch(() => null);
         // Unknown state counts as live: fail closed.
         if (st?.state !== 'paused' && st?.state !== 'rejected') others += o.currentDailyBudget ?? 0;
@@ -2139,7 +2141,7 @@ export class AnalyticsService {
         continue;
       }
       const res = await resumeFn({
-        workspaceId: this.workspaceId,
+        workspaceId: c.workspaceId || this.workspaceId,
         userId,
         probaCampaignId: c.probaCampaignId,
         platform: c.platform,
