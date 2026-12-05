@@ -146,6 +146,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
             redditAdsApiBaseUrl: config.connections.reddit.adsApiBaseUrl,
           }),
           audit: getAudit(),
+          onRebalanceCompleted: async ({ userId, threadId, goalId, summary }) => {
+            if (processorRef) {
+              await processorRef.notifyRebalanceCompleted(userId, threadId, goalId, summary);
+            }
+          },
           expand: (input) => (expandVia ? expandVia(input) : Promise.resolve()),
         })
       : null;
