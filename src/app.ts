@@ -87,11 +87,25 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   assertGatewayGuards();
   assertAnalyticsProductionGuards();
 
+  let analytics = options.analytics;
+  // Lazy refs for hooks wired after analytics & processor are constructed.
+  // eslint-disable-next-line prefer-const -- assigned after processor exists
+  let processorRef: CommandProcessor | null = null;
+  // eslint-disable-next-line prefer-const -- assigned after the processor exists; read lazily by the closure
+  let expandVia: AnalyticsServiceOptions['expand'];
+
   const brain =
     options.brain ??
     (await createRuntimeBrain({
       provider: options.brainProvider ?? (options.brainScenario ? 'mock' : undefined),
       scenario: options.brainScenario,
+      onDeliverableCampaignCreated: async ({ userId, goalId, threadId, platform }) => {
+        if (!analytics) return;
+        const res = await analytics.resumeGoalCampaigns(userId, goalId);
+        if (res.resumed > 0 && processorRef) {
+          await processorRef.notifyCampaignActivated(userId, threadId, goalId, platform);
+        }
+      },
     }));
 
   const assertionAuth =
@@ -117,10 +131,6 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   const connections = options.connections !== undefined ? options.connections : await createConnectionsRuntime();
 
-  let analytics = options.analytics;
-  // Staged rollout expansion asks the brain on the goal thread; bound once the processor exists.
-  // eslint-disable-next-line prefer-const -- assigned after the processor exists; read lazily by the closure
-  let expandVia: AnalyticsServiceOptions['expand'];
   if (analytics === undefined) {
     const runtime = await createGatewayRuntime();
     analytics = runtime
@@ -152,6 +162,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       ? { contextBridgeEnabled: options.contextBridgeEnabled }
       : {}),
   });
+  processorRef = processor;
 
   if (!config.isProduction && (options.devLogin ?? config.auth.devLoginEnabled)) {
     await fastify.register(devAuthRoutes);
