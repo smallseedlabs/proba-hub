@@ -276,6 +276,14 @@ export interface CommandProcessorOptions {
   memoryApiUrl?: string;
   /** Optional hook to emit episode summaries after autonomous Brain wakes. */
   onEpisodeSummary?: (input: EpisodeSummaryInput) => Promise<void>;
+  /** Post-commit hook to auto-activate a newly created deliverable campaign outside the command transaction. */
+  onAutoActivateCampaign?: (info: {
+    userId: string;
+    goalId: string;
+    threadId: string;
+    probaCampaignId: string;
+    platform: string;
+  }) => Promise<void>;
 }
 
 import {
@@ -310,6 +318,14 @@ export class CommandProcessor {
   private readonly now: () => Date;
   private readonly memoryApiUrl?: string;
   private readonly onEpisodeSummary?: (input: EpisodeSummaryInput) => Promise<void>;
+  private readonly onAutoActivateCampaign?: CommandProcessorOptions['onAutoActivateCampaign'];
+  private readonly pendingAutoActivations: Array<{
+    userId: string;
+    goalId: string;
+    threadId: string;
+    probaCampaignId: string;
+    platform: string;
+  }> = [];
   /** Last packet attached to a brain step in this process (for tests / step linkage). */
   lastAttachedPacket: ContextPacket | null = null;
   lastAttachedStep: { stepId: string; stepType: string; packetId: string; packetHash: string } | null =
@@ -324,6 +340,7 @@ export class CommandProcessor {
     this.now = options.now ?? (() => new Date());
     this.memoryApiUrl = options.memoryApiUrl;
     this.onEpisodeSummary = options.onEpisodeSummary;
+    this.onAutoActivateCampaign = options.onAutoActivateCampaign;
     if (options.contextClient === undefined) {
       this.bridge = null;
     } else {
@@ -356,6 +373,19 @@ export class CommandProcessor {
     // Only now are the events committed and visible to the relay. Kicking from
     // inside the transaction callback raced COMMIT and fell back to the poll.
     void kickOutboxRelay();
+    if (this.onAutoActivateCampaign && this.pendingAutoActivations.length > 0) {
+      const toActivate: typeof this.pendingAutoActivations = [];
+      for (let i = this.pendingAutoActivations.length - 1; i >= 0; i -= 1) {
+        if (this.pendingAutoActivations[i]!.userId === userId) {
+          toActivate.unshift(...this.pendingAutoActivations.splice(i, 1));
+        }
+      }
+      for (const item of toActivate) {
+        await this.onAutoActivateCampaign(item).catch((err) => {
+          logger.warn({ err, ...item }, 'post-commit campaign auto-activation failed');
+        });
+      }
+    }
     if (envelope.type === 'answer_ask' && envelope.threadId && !opts.skipOneClickFollowUps) {
       await this.runOneClickFollowUps(userId, envelope.threadId);
     }
@@ -2673,6 +2703,17 @@ export class CommandProcessor {
     return event;
   }
 
+  /** Queue a deliverable campaign for post-commit auto-activation (avoids nested transaction lock contention). */
+  queueAutoActivation(info: {
+    userId: string;
+    goalId: string;
+    threadId: string;
+    probaCampaignId: string;
+    platform: string;
+  }): void {
+    this.pendingAutoActivations.push(info);
+  }
+
   /**
    * Broadcast a live SSE status update + system note after a newly created campaign is auto-activated.
    */
@@ -2690,6 +2731,22 @@ export class CommandProcessor {
         `Launched (${platform}): campaign created and activated within your approved limits. You can pause it any time.`
       );
     });
+    void kickOutboxRelay();
+  }
+
+  /**
+   * Broadcast a live SSE system note when auto-activation could not activate a newly created campaign.
+   */
+  async notifyCampaignActivationFailed(userId: string, threadId: string, platform: string, reason: string): Promise<void> {
+    await transaction(async (client) => {
+      await this.postSystemNote(
+        client,
+        userId,
+        threadId,
+        `Created (${platform}) paused: auto-activation did not complete (${reason}). Nothing is spending.`
+      );
+    });
+    void kickOutboxRelay();
   }
 
   /** answer_ask payloads from clients omit askType; add it from the stored ask. */
