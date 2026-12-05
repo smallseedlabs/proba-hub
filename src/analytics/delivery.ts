@@ -906,15 +906,17 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
         ]);
         const adSets = adSetsRes?.ok ? (((await adSetsRes.json().catch(() => null)) as { data?: Array<{ id?: string }> } | null)?.data ?? []) : [];
         const ads = adsRes?.ok ? (((await adsRes.json().catch(() => null)) as { data?: Array<{ id?: string }> } | null)?.data ?? []) : [];
+        let adsFailed = 0;
         for (const adSet of adSets) {
           if (!adSet.id) continue;
-          await this.fetchImpl(`${META_GRAPH_API_BASE}/${encodeURIComponent(adSet.id)}`, {
+          const adSetToggleRes = await this.fetchImpl(`${META_GRAPH_API_BASE}/${encodeURIComponent(adSet.id)}`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ status: targetStatus }),
             redirect: 'error',
             signal: AbortSignal.timeout(this.timeoutMs),
           }).catch(() => null);
+          if (!adSetToggleRes?.ok) adsFailed += 1;
         }
         let adsToggled = 0;
         for (const ad of ads) {
@@ -927,8 +929,12 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
             signal: AbortSignal.timeout(this.timeoutMs),
           }).catch(() => null);
           if (adToggleRes?.ok) adsToggled += 1;
+          else adsFailed += 1;
         }
-        return { ok: true, adsToggled: Math.max(1, adsToggled) };
+        if (adsFailed > 0 && adsToggled === 0 && (adSets.length > 0 || ads.length > 0)) {
+          return { ok: false, adsToggled: 0, error: `Meta adset/ad ${targetStatus.toLowerCase()} failed` };
+        }
+        return { ok: true, adsToggled };
       }
 
       const campRes = await this.patchObject(
@@ -936,6 +942,9 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
         `/campaigns/${encodeURIComponent(input.providerCampaignId)}`,
         { data: { configured_status: targetStatus } }
       );
+      if (!campRes) {
+        return { ok: false, adsToggled: 0, error: `Reddit campaign ${targetStatus.toLowerCase()} failed` };
+      }
       const accountId = input.accountId || issued.accountId;
       const [adGroupsList, adsList] = await Promise.all([
         this.getList(issued.accessToken, `/ad_accounts/${encodeURIComponent(accountId)}/ad_groups`),

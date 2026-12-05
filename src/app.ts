@@ -99,11 +99,9 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     (await createRuntimeBrain({
       provider: options.brainProvider ?? (options.brainScenario ? 'mock' : undefined),
       scenario: options.brainScenario,
-      onDeliverableCampaignCreated: async ({ userId, goalId, threadId, platform }) => {
-        if (!analytics) return;
-        const res = await analytics.resumeGoalCampaigns(userId, goalId);
-        if (res.resumed > 0 && processorRef) {
-          await processorRef.notifyCampaignActivated(userId, threadId, goalId, platform);
+      onDeliverableCampaignCreated: async (info) => {
+        if (processorRef) {
+          processorRef.queueAutoActivation(info);
         }
       },
     }));
@@ -158,6 +156,21 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     assertionMinter: assertionAuth.minter,
     onEmergencyStop: analytics ? (uid) => analytics!.emergencyPauseAll(uid) : undefined,
     onOneClickActivate: analytics ? (input) => analytics!.activateWithGrant(input) : undefined,
+    onAutoActivateCampaign: analytics
+      ? async ({ userId, goalId, threadId, probaCampaignId, platform }) => {
+          try {
+            const res = await analytics!.resumeSingleCampaign(userId, probaCampaignId);
+            if (res.resumed > 0) {
+              await processor.notifyCampaignActivated(userId, threadId, goalId, platform);
+            } else {
+              await processor.notifyCampaignActivationFailed(userId, threadId, platform, 'activation_not_confirmed');
+            }
+          } catch (error) {
+            const reason = error instanceof Error ? error.message.slice(0, 140) : 'activation_failed';
+            await processor.notifyCampaignActivationFailed(userId, threadId, platform, reason);
+          }
+        }
+      : undefined,
     ...(options.contextBridgeEnabled !== undefined
       ? { contextBridgeEnabled: options.contextBridgeEnabled }
       : {}),

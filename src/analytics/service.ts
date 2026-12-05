@@ -1152,18 +1152,27 @@ export class AnalyticsService {
   async scheduleTick(): Promise<{ attempted: number; coalesced: number; skipped: number }> {
     const brain = this.options.reviewer === 'brain';
     // Brain reviewer: only campaigns whose chosen check time has come (first look after the minimum interval).
+    // Query across all workspaces (user workspaces are ws_<userId>, not necessarily this.workspaceId).
     const due = await pool.query<{ user_id: string; proba_campaign_id: string }>(
       brain
         ? `SELECT c.user_id, c.proba_campaign_id FROM analytics_campaigns c
+           LEFT JOIN goals g ON g.id = c.goal_id AND g.user_id = c.user_id
            LEFT JOIN execution_state e ON e.user_id = c.user_id
-           WHERE c.workspace_id = $1 AND c.review_enabled = TRUE AND COALESCE(e.state, 'running') = 'running'
-             AND COALESCE(c.next_check_at, c.created_at + make_interval(secs => $2)) <= $3
+           WHERE c.review_enabled = TRUE
+             AND c.provider_campaign_id IS NOT NULL
+             AND COALESCE(g.status, 'active') = 'active'
+             AND COALESCE(e.state, 'running') = 'running'
+             AND COALESCE(c.next_check_at, c.created_at + make_interval(secs => $1)) <= $2
            ORDER BY COALESCE(c.next_check_at, c.created_at) ASC LIMIT 500`
         : `SELECT c.user_id, c.proba_campaign_id FROM analytics_campaigns c
+           LEFT JOIN goals g ON g.id = c.goal_id AND g.user_id = c.user_id
            LEFT JOIN execution_state e ON e.user_id = c.user_id
-           WHERE c.workspace_id = $1 AND c.review_enabled = TRUE AND COALESCE(e.state, 'running') = 'running'
+           WHERE c.review_enabled = TRUE
+             AND c.provider_campaign_id IS NOT NULL
+             AND COALESCE(g.status, 'active') = 'active'
+             AND COALESCE(e.state, 'running') = 'running'
            ORDER BY c.updated_at ASC LIMIT 500`,
-      brain ? [this.workspaceId, this.bounds.minCheckHours * 3600, this.now()] : [this.workspaceId]
+      brain ? [this.bounds.minCheckHours * 3600, this.now()] : []
     );
     let attempted = 0;
     let coalesced = 0;
@@ -1184,14 +1193,13 @@ export class AnalyticsService {
       }
     }
     // 5-minute deterministic Goal Spend Guard: runs for ALL active goals (decoupled from 6h-72h review cadence).
-    const activeGoals = await pool.query<{ goal_id: string; user_id: string; budget: unknown }>(
-      `SELECT DISTINCT c.goal_id::text AS goal_id, c.user_id, g.budget
+    const activeGoals = await pool.query<{ goal_id: string; user_id: string; workspace_id: string; budget: unknown }>(
+      `SELECT DISTINCT c.goal_id::text AS goal_id, c.user_id, c.workspace_id, g.budget
        FROM analytics_campaigns c
        JOIN goals g ON g.id = c.goal_id AND g.user_id = c.user_id
        LEFT JOIN execution_state e ON e.user_id = c.user_id
-       WHERE c.workspace_id = $1 AND c.goal_id IS NOT NULL AND g.status = 'active'
-         AND COALESCE(e.state, 'running') = 'running'`,
-      [this.workspaceId]
+       WHERE c.goal_id IS NOT NULL AND g.status = 'active'
+         AND COALESCE(e.state, 'running') = 'running'`
     );
     for (const g of activeGoals.rows) {
       const rawBudget = g.budget as { total?: number } | null | undefined;
@@ -1202,7 +1210,7 @@ export class AnalyticsService {
       for (const c of goalCampaigns) {
         const delivery = this.options.delivery
           ? await this.options.delivery
-              .resolve({ workspaceId: this.workspaceId, userId: g.user_id, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
+              .resolve({ workspaceId: g.workspace_id || this.workspaceId, userId: g.user_id, probaCampaignId: c.probaCampaignId, platform: c.platform, accountId: c.accountId, providerCampaignId: c.providerCampaignId })
               .catch(() => null)
           : null;
         const m = delivery?.nativeMetrics ?? metricTotalsOf(await this.latestCompletedSummary(g.user_id, c.probaCampaignId));
@@ -1215,11 +1223,10 @@ export class AnalyticsService {
       }
     }
 
-    // After the metrics sync: optimise each goal with more than one cell, or a staged plan, once per tick.
+    // After the metrics sync: optimise all active goals with more than one cell, or a staged plan, once per tick.
     const goals = new Map<string, string>();
-    for (const row of due.rows) {
-      const g = (await pool.query<{ goal_id: string }>('SELECT goal_id FROM analytics_campaigns WHERE proba_campaign_id = $1', [row.proba_campaign_id])).rows[0];
-      if (g?.goal_id) goals.set(g.goal_id, row.user_id);
+    for (const g of activeGoals.rows) {
+      goals.set(g.goal_id, g.user_id);
     }
     for (const [goalId, userId] of goals) {
       await this.rebalanceGoal(userId, goalId, { trigger: 'schedule' }).catch((error) =>
@@ -1486,11 +1493,11 @@ export class AnalyticsService {
 
   private async scheduleNext(userId: string, probaCampaignId: string, at: Date, reason: string, checkpoint: string | null): Promise<void> {
     await pool.query(
-      `UPDATE analytics_campaigns SET next_check_at = $4, next_check_reason = $5, last_reviewed_at = $7, wake_event = NULL,
-         checkpoints_done = CASE WHEN $6::text IS NULL OR $6 = ANY(checkpoints_done) THEN checkpoints_done ELSE array_append(checkpoints_done, $6::text) END,
+      `UPDATE analytics_campaigns SET next_check_at = $3, next_check_reason = $4, last_reviewed_at = $6, wake_event = NULL,
+         checkpoints_done = CASE WHEN $5::text IS NULL OR $5 = ANY(checkpoints_done) THEN checkpoints_done ELSE array_append(checkpoints_done, $5::text) END,
          updated_at = NOW()
-       WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
-      [this.workspaceId, userId, probaCampaignId, at, reason.slice(0, 500), checkpoint, this.now()]
+       WHERE user_id = $1 AND proba_campaign_id = $2`,
+      [userId, probaCampaignId, at, reason.slice(0, 500), checkpoint, this.now()]
     );
   }
 
@@ -1576,16 +1583,19 @@ export class AnalyticsService {
       if (rows.length > 0 && !latest.has(r.probaCampaignId)) latest.set(r.probaCampaignId, rows);
     }
     const sumOf = (field: string): number | null => {
-      if (campaigns.length === 0 || latest.size < campaigns.length) return null;
+      if (campaigns.length === 0 || latest.size === 0) return null;
+      let seen = false;
       let total = 0;
       for (const rows of latest.values()) {
         for (const row of rows) {
           const v = row[field];
-          if (typeof v !== 'number') return null;
-          total += v;
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            seen = true;
+            total += v;
+          }
         }
       }
-      return total;
+      return seen ? total : null;
     };
     const spent = sumOf('spend');
     const clicks = sumOf('clicks');
@@ -1651,8 +1661,6 @@ export class AnalyticsService {
         if (typeof v === 'number' && Number.isFinite(v)) {
           seen = true;
           total += v;
-        } else {
-          return null;
         }
       }
       return seen ? total : null;
@@ -1747,15 +1755,15 @@ export class AnalyticsService {
   async resumeGoalCampaigns(userId: string, goalId: string): Promise<{ resumed: number; failed: number }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3 AND provider_campaign_id IS NOT NULL`,
-        [this.workspaceId, userId, goalId]
+        `SELECT * FROM analytics_campaigns WHERE user_id = $1 AND goal_id = $2 AND provider_campaign_id IS NOT NULL`,
+        [userId, goalId]
       )
     ).rows.map(campaignRow);
     const res = await this.resumeCampaignList(userId, campaigns, 'manual_goal_resume');
     if (res.resumed > 0) {
       await pool.query(
-        `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3`,
-        [this.workspaceId, userId, goalId]
+        `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE user_id = $1 AND goal_id = $2`,
+        [userId, goalId]
       );
       await pool.query(`UPDATE goals SET status = 'active', updated_at = now() WHERE id = $1 AND user_id = $2 AND status = 'paused'`, [
         goalId,
@@ -1793,8 +1801,8 @@ export class AnalyticsService {
   ): Promise<{ resumed: number; failed: number }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND provider_campaign_id IS NOT NULL`,
-        [this.workspaceId, userId, probaCampaignId]
+        `SELECT * FROM analytics_campaigns WHERE user_id = $1 AND proba_campaign_id = $2 AND provider_campaign_id IS NOT NULL`,
+        [userId, probaCampaignId]
       )
     ).rows.map(campaignRow);
     if (campaigns.length === 0) {
@@ -1810,8 +1818,8 @@ export class AnalyticsService {
     }
     if (res.resumed > 0) {
       await pool.query(
-        `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
-        [this.workspaceId, userId, probaCampaignId]
+        `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE user_id = $1 AND proba_campaign_id = $2`,
+        [userId, probaCampaignId]
       );
       await pool.query(
         `UPDATE goals SET status = 'active', updated_at = now() WHERE id = $1 AND user_id = $2 AND status = 'paused'`,
