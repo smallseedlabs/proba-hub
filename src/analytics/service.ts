@@ -366,7 +366,7 @@ export class AnalyticsService {
            current_daily_budget = CASE WHEN $5::boolean THEN $6::numeric ELSE current_daily_budget END,
            rules = COALESCE($7::jsonb, rules),
            updated_at = NOW()
-         WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3
+         WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3
          RETURNING *`,
         [
           this.workspaceId,
@@ -398,7 +398,7 @@ export class AnalyticsService {
 
   async listCampaigns(userId: string): Promise<AnalyticsCampaign[]> {
     const result = await pool.query(
-      'SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 ORDER BY created_at DESC LIMIT 200',
+      `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 ORDER BY created_at DESC LIMIT 200`,
       [this.workspaceId, userId]
     );
     return result.rows.map(campaignRow);
@@ -406,7 +406,7 @@ export class AnalyticsService {
 
   private async getCampaign(userId: string, probaCampaignId: string): Promise<AnalyticsCampaign> {
     const result = await pool.query(
-      'SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3',
+      `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3`,
       [this.workspaceId, userId, probaCampaignId]
     );
     const row = result.rows[0];
@@ -416,7 +416,7 @@ export class AnalyticsService {
 
   async listReviews(userId: string, probaCampaignId?: string): Promise<AnalyticsReview[]> {
     const result = await pool.query(
-      `SELECT * FROM analytics_reviews WHERE workspace_id = $1 AND user_id = $2
+      `SELECT * FROM analytics_reviews WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2
          AND ($3::text IS NULL OR proba_campaign_id = $3)
        ORDER BY created_at DESC LIMIT 100`,
       [this.workspaceId, userId, probaCampaignId ?? null]
@@ -427,7 +427,7 @@ export class AnalyticsService {
   async listProposals(userId: string, status?: string): Promise<AnalyticsProposal[]> {
     await this.expireStale(userId);
     const result = await pool.query(
-      `SELECT * FROM analytics_proposals WHERE workspace_id = $1 AND user_id = $2
+      `SELECT * FROM analytics_proposals WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2
          AND ($3::text IS NULL OR status = $3)
        ORDER BY created_at DESC LIMIT 100`,
       [this.workspaceId, userId, status ?? null]
@@ -438,7 +438,7 @@ export class AnalyticsService {
   private async expireStale(userId: string): Promise<void> {
     const expired = await pool.query<{ id: string; proba_campaign_id: string; goal_id: string }>(
       `UPDATE analytics_proposals SET status = 'expired', updated_at = NOW()
-       WHERE workspace_id = $1 AND user_id = $2 AND status = 'pending' AND review_window_until <= $3
+       WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND status = 'pending' AND review_window_until <= $3
        RETURNING id, proba_campaign_id, goal_id`,
       [this.workspaceId, userId, this.now()]
     );
@@ -464,7 +464,7 @@ export class AnalyticsService {
   async latestCompletedSummary(userId: string, probaCampaignId: string): Promise<Record<string, unknown> | undefined> {
     const result = await pool.query(
       `SELECT summary FROM analytics_reviews
-       WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND status = 'completed' AND summary IS NOT NULL
+       WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3 AND status = 'completed' AND summary IS NOT NULL
        ORDER BY created_at DESC LIMIT 1`,
       [this.workspaceId, userId, probaCampaignId]
     );
@@ -531,7 +531,7 @@ export class AnalyticsService {
     );
     if (!inserted.rows[0]) {
       const existing = await pool.query(
-        `SELECT * FROM analytics_reviews WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3
+        `SELECT * FROM analytics_reviews WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3
            AND window_key = $4 AND intent = $5`,
         [this.workspaceId, userId, probaCampaignId, key, intent]
       );
@@ -697,7 +697,7 @@ export class AnalyticsService {
     await transaction(async (client) => {
       await client.query(
         `UPDATE analytics_proposals SET status = 'superseded', updated_at = NOW()
-         WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND status = 'pending'`,
+         WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3 AND status = 'pending'`,
         [this.workspaceId, userId, campaign.probaCampaignId]
       );
       const inserted = await client.query<{ id: string }>(
@@ -855,7 +855,7 @@ export class AnalyticsService {
       if (ok && proposal.verb === 'ads.update_campaign' && typeof proposal.args.dailyBudget === 'number') {
         await client.query(
           `UPDATE analytics_campaigns SET current_daily_budget = $4, updated_at = NOW()
-           WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
+           WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3`,
           [this.workspaceId, userId, proposal.probaCampaignId, proposal.args.dailyBudget]
         );
       }
@@ -1314,7 +1314,7 @@ export class AnalyticsService {
     );
     if (!inserted.rows[0]) {
       const existing = await pool.query(
-        `SELECT * FROM analytics_reviews WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3
+        `SELECT * FROM analytics_reviews WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3
            AND window_key = $4 AND intent = 'brain'`,
         [this.workspaceId, userId, probaCampaignId, key]
       );
@@ -1337,7 +1337,7 @@ export class AnalyticsService {
     // Fetch sibling experiment cells under the same goal so the Brain Reviewer can compare multi-cell performance head-to-head.
     const siblingRows = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3 AND proba_campaign_id <> $4 ORDER BY created_at`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND goal_id = $3 AND proba_campaign_id <> $4 ORDER BY created_at`,
         [this.workspaceId, userId, campaign.goalId, probaCampaignId]
       )
     ).rows.map(campaignRow);
@@ -1531,7 +1531,7 @@ export class AnalyticsService {
     );
     const result = await pool.query(
       `UPDATE analytics_campaigns SET next_check_at = $4, next_check_reason = $5, wake_event = $6, updated_at = NOW()
-       WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 RETURNING *`,
+       WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3 RETURNING *`,
       [this.workspaceId, userId, probaCampaignId, at, `woken: ${event}`, event]
     );
     await this.options.audit.emit(
@@ -1565,7 +1565,7 @@ export class AnalyticsService {
     if (!g) throw new AnalyticsError('goal_not_found', 'goal not found', 404);
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3 ORDER BY created_at`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND goal_id = $3 ORDER BY created_at`,
         [this.workspaceId, userId, goalId]
       )
     ).rows.map(campaignRow);
@@ -1573,7 +1573,7 @@ export class AnalyticsService {
     const reviews = ids.length
       ? (
           await pool.query(
-            `SELECT * FROM analytics_reviews WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = ANY($3)
+            `SELECT * FROM analytics_reviews WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = ANY($3)
                AND status = 'completed' ORDER BY created_at DESC LIMIT 20`,
             [this.workspaceId, userId, ids]
           )
@@ -1583,7 +1583,7 @@ export class AnalyticsService {
       ? (
           await pool.query(
             `SELECT id, review_id, verb, status, created_at FROM analytics_proposals
-             WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = ANY($3) ORDER BY created_at DESC LIMIT 20`,
+             WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = ANY($3) ORDER BY created_at DESC LIMIT 20`,
             [this.workspaceId, userId, ids]
           )
         ).rows
@@ -1733,7 +1733,7 @@ export class AnalyticsService {
   async emergencyPauseAll(userId: string): Promise<{ paused: number; failed: number }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND provider_campaign_id IS NOT NULL`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND provider_campaign_id IS NOT NULL`,
         [this.workspaceId, userId]
       )
     ).rows.map(campaignRow);
@@ -1750,7 +1750,7 @@ export class AnalyticsService {
   ): Promise<{ paused: number; failed: number }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3 AND provider_campaign_id IS NOT NULL`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND goal_id = $3 AND provider_campaign_id IS NOT NULL`,
         [this.workspaceId, userId, goalId]
       )
     ).rows.map(campaignRow);
@@ -1797,7 +1797,7 @@ export class AnalyticsService {
   ): Promise<{ paused: number; failed: number }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND provider_campaign_id IS NOT NULL`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3 AND provider_campaign_id IS NOT NULL`,
         [this.workspaceId, userId, probaCampaignId]
       )
     ).rows.map(campaignRow);
@@ -1855,7 +1855,7 @@ export class AnalyticsService {
   ): Promise<{ probaCampaignId: string; paused: number; failed: number; proposalsCancelled: number }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3`,
         [this.workspaceId, userId, probaCampaignId]
       )
     ).rows.map(campaignRow);
@@ -1868,14 +1868,14 @@ export class AnalyticsService {
     await pool.query(
       `UPDATE analytics_campaigns
        SET review_enabled = false, updated_at = now()
-       WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
+       WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3`,
       [this.workspaceId, userId, probaCampaignId]
     );
 
     const propRes = await pool.query(
       `UPDATE analytics_proposals
        SET status = 'rejected', decided_at = now()
-       WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND status = 'pending'`,
+       WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3 AND status = 'pending'`,
       [this.workspaceId, userId, probaCampaignId]
     );
 
@@ -1905,7 +1905,7 @@ export class AnalyticsService {
 
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND goal_id = $3`,
         [this.workspaceId, userId, goalId]
       )
     ).rows.map(campaignRow);
@@ -1916,7 +1916,7 @@ export class AnalyticsService {
     await pool.query(
       `UPDATE analytics_campaigns
        SET review_enabled = false, updated_at = now()
-       WHERE workspace_id = $1 AND user_id = $2 AND goal_id = $3`,
+       WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND goal_id = $3`,
       [this.workspaceId, userId, goalId]
     );
 
@@ -1926,7 +1926,7 @@ export class AnalyticsService {
       const propRes = await pool.query(
         `UPDATE analytics_proposals
          SET status = 'rejected', decided_at = now()
-         WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = ANY($3) AND status = 'pending'`,
+         WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = ANY($3) AND status = 'pending'`,
         [this.workspaceId, userId, ids]
       );
       proposalsCancelled = propRes.rowCount ?? 0;
@@ -2043,7 +2043,7 @@ export class AnalyticsService {
   }): Promise<{ ok: boolean; reason?: string }> {
     const campaigns = (
       await pool.query(
-        `SELECT * FROM analytics_campaigns WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3 AND goal_id = $4 AND provider_campaign_id IS NOT NULL`,
+        `SELECT * FROM analytics_campaigns WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3 AND goal_id = $4 AND provider_campaign_id IS NOT NULL`,
         [this.workspaceId, input.userId, input.probaCampaignId, input.goalId]
       )
     ).rows.map(campaignRow);
@@ -2051,7 +2051,7 @@ export class AnalyticsService {
     const res = await this.resumeCampaignList(input.userId, campaigns, 'one_click_launch', input.grant);
     if (res.resumed !== 1) return { ok: false, reason: res.refused[0]?.reason ?? 'activation_failed' };
     await pool.query(
-      `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE workspace_id = $1 AND user_id = $2 AND proba_campaign_id = $3`,
+      `UPDATE analytics_campaigns SET review_enabled = TRUE, updated_at = now() WHERE (workspace_id = $1 OR workspace_id = 'ws_' || user_id) AND user_id = $2 AND proba_campaign_id = $3`,
       [this.workspaceId, input.userId, input.probaCampaignId]
     );
     await pool.query(`UPDATE goals SET status = 'active', updated_at = now() WHERE id = $1 AND user_id = $2`, [input.goalId, input.userId]);
