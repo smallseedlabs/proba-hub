@@ -1159,7 +1159,6 @@ export class AnalyticsService {
            LEFT JOIN goals g ON g.id = c.goal_id AND g.user_id = c.user_id
            LEFT JOIN execution_state e ON e.user_id = c.user_id
            WHERE c.review_enabled = TRUE
-             AND c.provider_campaign_id IS NOT NULL
              AND COALESCE(g.status, 'active') = 'active'
              AND COALESCE(e.state, 'running') = 'running'
              AND COALESCE(c.next_check_at, c.created_at + make_interval(secs => $1)) <= $2
@@ -1168,7 +1167,6 @@ export class AnalyticsService {
            LEFT JOIN goals g ON g.id = c.goal_id AND g.user_id = c.user_id
            LEFT JOIN execution_state e ON e.user_id = c.user_id
            WHERE c.review_enabled = TRUE
-             AND c.provider_campaign_id IS NOT NULL
              AND COALESCE(g.status, 'active') = 'active'
              AND COALESCE(e.state, 'running') = 'running'
            ORDER BY c.updated_at ASC LIMIT 500`,
