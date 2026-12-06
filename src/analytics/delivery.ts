@@ -732,6 +732,23 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
     ]);
 
     if (!campRes.ok) {
+      const errBody = await campRes.text().catch(() => '');
+      if (campRes.status === 404 || (campRes.status === 400 && /does not exist|unsupported get request/i.test(errBody))) {
+        return {
+          state: 'paused',
+          label: 'Deleted on Meta',
+          summary: 'This campaign was deleted or archived in Meta Ads Manager.',
+          causes: [],
+          campaignConfiguredStatus: 'DELETED',
+          campaignEffectiveStatus: 'DELETED',
+          adGroupEffectiveStatus: null,
+          adEffectiveStatus: null,
+          rejectionReason: null,
+          postUrl: null,
+          previewUrl: null,
+          checkedAt,
+        };
+      }
       throw new Error(`Meta campaign lookup failed: ${campRes.status}`);
     }
     const camp = (await campRes.json().catch(() => null)) as {
