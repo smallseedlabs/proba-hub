@@ -377,23 +377,36 @@ export class CommandProcessor {
     // committed first, before the processing transaction takes its own client.
     const pendingGoalId = envelope.type === 'create_goal' ? randomUUID() : undefined;
     if (pendingGoalId) await reservePendingGoal({ goalId: pendingGoalId, userId, workspaceId: tenantWorkspaceId(userId) });
-    const result = await transaction((client) =>
-      this.processInTransaction(client, userId, envelope, startedAt, pendingGoalId, opts)
-    );
+    let result: Awaited<ReturnType<CommandProcessor['processInTransaction']>>;
+    try {
+      result = await transaction((client) =>
+        this.processInTransaction(client, userId, envelope, startedAt, pendingGoalId, opts)
+      );
+    } catch (err) {
+      for (let i = this.pendingAutoActivations.length - 1; i >= 0; i -= 1) {
+        if (this.pendingAutoActivations[i]!.userId === userId) {
+          this.pendingAutoActivations.splice(i, 1);
+        }
+      }
+      throw err;
+    }
     // Only now are the events committed and visible to the relay. Kicking from
     // inside the transaction callback raced COMMIT and fell back to the poll.
     void kickOutboxRelay();
-    if (this.onAutoActivateCampaign && this.pendingAutoActivations.length > 0) {
+    if (this.pendingAutoActivations.length > 0) {
       const toActivate: typeof this.pendingAutoActivations = [];
       for (let i = this.pendingAutoActivations.length - 1; i >= 0; i -= 1) {
         if (this.pendingAutoActivations[i]!.userId === userId) {
           toActivate.unshift(...this.pendingAutoActivations.splice(i, 1));
         }
       }
-      for (const item of toActivate) {
-        await this.onAutoActivateCampaign(item).catch((err) => {
-          logger.warn({ err, ...item }, 'post-commit campaign auto-activation failed');
-        });
+      // In 1-Click mode (skipOneClickFollowUps: true), runOneClickFollowUps owns activation & the launch note.
+      if (this.onAutoActivateCampaign && !opts.skipOneClickFollowUps) {
+        for (const item of toActivate) {
+          await this.onAutoActivateCampaign(item).catch((err) => {
+            logger.warn({ err, ...item }, 'post-commit campaign auto-activation failed');
+          });
+        }
       }
     }
     if (envelope.type === 'answer_ask' && envelope.threadId && !opts.skipOneClickFollowUps) {
