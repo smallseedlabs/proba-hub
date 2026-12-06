@@ -837,9 +837,12 @@ export class HubCampaignDeliveryResolver implements CampaignDeliveryResolver {
       label = 'Not delivering · Issues';
       summary = causes[0] ? `Meta Ads delivery issue: ${causes[0]}` : 'Meta Ads reported delivery issues.';
     } else if (campEffective === 'ACTIVE' && (!adEffective || adEffective === 'ACTIVE')) {
+      const hasImpressions = (nativeMetrics?.impressions ?? 0) > 0;
       state = 'delivering';
-      label = 'Active · Delivering';
-      summary = 'Campaign and ad creative are approved and actively delivering on Meta Ads.';
+      label = hasImpressions ? 'Active · Delivering' : 'Active · Preparing';
+      summary = hasImpressions
+        ? 'Campaign and ad creative are approved and actively delivering on Meta Ads.'
+        : 'Campaign is active on Meta Ads and preparing delivery (0 impressions reported yet).';
     }
 
     return {
