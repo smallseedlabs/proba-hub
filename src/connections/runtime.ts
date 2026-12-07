@@ -7,6 +7,7 @@ import { loadTokenCipher } from './crypto.js';
 import type { ConnectionProviderAdapter, ConnectionProviderId } from './provider.js';
 import { MetaConnectionAdapter } from './meta.js';
 import { RedditConnectionAdapter } from './reddit.js';
+import { isWorkspaceManaged } from '../services/user-access.js';
 import { ConnectionsService } from './service.js';
 import { AdsServiceTokenVerifier } from './service-token.js';
 
@@ -81,6 +82,8 @@ export async function createConnectionsRuntime(): Promise<ConnectionsRuntime | n
   }
   const service = new ConnectionsService({
     workspaceId: config.audit.workspaceId,
+    managedWorkspaceId: c.managedWorkspaceId,
+    isManagedWorkspace: isWorkspaceManaged,
     providers,
     redirectUris,
     cipher,

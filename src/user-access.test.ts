@@ -97,4 +97,18 @@ describe('user_access (DB-controlled roles)', () => {
     expect(await access.isEmailAllowed(STRANGER)).toBe(true);
     expect(await access.roleForEmail(STRANGER)).toBe('operator');
   });
+
+  it('allows open signup via HUB_ALLOWED_EMAILS=* with HUB_DEFAULT_ROLE=managed while honoring explicit blocks', async () => {
+    process.env.HUB_ALLOWED_EMAILS = '*';
+    process.env.HUB_DEFAULT_ROLE = 'managed';
+    await access.upsertUserAccess({ email: OP, role: 'operator', allowed: true, updatedBy: OP });
+    await access.upsertUserAccess({ email: 'banned@example.com', role: 'managed', allowed: false, updatedBy: OP });
+
+    expect(await access.isEmailAllowed(STRANGER)).toBe(true);
+    expect(await access.roleForEmail(STRANGER)).toBe('instant_managed');
+    expect(await access.roleForEmail(OP)).toBe('operator');
+    expect(await access.isEmailAllowed('banned@example.com')).toBe(false);
+
+    delete process.env.HUB_DEFAULT_ROLE;
+  });
 });

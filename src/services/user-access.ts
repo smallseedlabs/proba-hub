@@ -125,37 +125,52 @@ export async function getUserAccess(email: string | null | undefined): Promise<U
  */
 export async function isEmailAllowed(email: string | null | undefined): Promise<boolean> {
   if (!email) return false;
+  const allowlist = parseEmailSet(process.env.HUB_ALLOWED_EMAILS);
+  const openSignup = allowlist.includes('*');
   const count = await tableCount();
   if (count > 0) {
     const row = await getUserAccess(email);
-    return row?.allowed === true;
+    if (row) return row.allowed === true;
+    return openSignup;
   }
-  const allowlist = parseEmailSet(process.env.HUB_ALLOWED_EMAILS);
-  if (allowlist.length === 0) return true;
+  if (allowlist.length === 0 || openSignup) return true;
   return allowlist.includes(normalizeAccessEmail(email));
 }
 
 /**
  * Role for an allowed email.
- * Table has rows: from the row (missing row should already have been refused).
- * Table empty: same env fallback as before (no lists = operator, for tests).
+ * Table has rows: from the row; if missing (e.g. open signup via HUB_ALLOWED_EMAILS=*),
+ * checks env lists / HUB_DEFAULT_ROLE.
  */
 export async function roleForEmail(email: string): Promise<ProbaUserRole> {
   const count = await tableCount();
   if (count > 0) {
     const row = await getUserAccess(email);
     if (row?.allowed) return toProbaUserRole(row.role);
-    return 'instant_byo';
   }
   const lower = normalizeAccessEmail(email);
   const operators = parseEmailSet(process.env.HUB_OPERATOR_EMAILS);
   const managed = parseEmailSet(process.env.HUB_MANAGED_EMAILS);
   if (operators.includes(lower)) return 'operator';
   if (managed.includes(lower)) return 'instant_managed';
-  if (operators.length === 0 && managed.length === 0 && parseEmailSet(process.env.HUB_ALLOWED_EMAILS).length === 0) {
+  const defaultRole = (process.env.HUB_DEFAULT_ROLE ?? '').trim().toLowerCase();
+  if (defaultRole === 'managed') return 'instant_managed';
+  if (defaultRole === 'byo') return 'instant_byo';
+  if (count === 0 && operators.length === 0 && managed.length === 0 && parseEmailSet(process.env.HUB_ALLOWED_EMAILS).length === 0) {
     return 'operator';
   }
   return 'instant_byo';
+}
+
+/** True when `ws_<userId>` belongs to an `instant_managed` user. */
+export async function isWorkspaceManaged(workspaceId: string): Promise<boolean> {
+  if (!workspaceId.startsWith('ws_')) return false;
+  const userId = workspaceId.slice(3);
+  if (!userId) return false;
+  const { rows } = await pool.query<{ email: string }>('SELECT email FROM users WHERE id = $1', [userId]);
+  const email = rows[0]?.email;
+  if (!email) return false;
+  return (await roleForEmail(email)) === 'instant_managed';
 }
 
 export async function listUserAccess(): Promise<UserAccessRow[]> {
