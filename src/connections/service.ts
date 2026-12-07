@@ -97,6 +97,10 @@ interface ConnectionRow {
 export interface ConnectionsServiceOptions {
   workspaceId: string;
   multiTenant?: boolean;
+  /** Optional platform-managed workspace holding shared connections for instant_managed workspaces. */
+  managedWorkspaceId?: string;
+  /** Predicate returning true when the target workspace belongs to an instant_managed user. */
+  isManagedWorkspace?: (workspaceId: string) => Promise<boolean>;
   providers: Partial<Record<ConnectionProviderId, ConnectionProviderAdapter>>;
   /** Exact redirect URI registered with each provider app. */
   redirectUris: Partial<Record<ConnectionProviderId, string>>;
@@ -173,13 +177,40 @@ export class ConnectionsService {
     };
   }
 
+  private async shouldUseManagedFallback(workspaceId: string): Promise<boolean> {
+    const managedWs = this.options.managedWorkspaceId;
+    if (!managedWs || managedWs === workspaceId) return false;
+    if (!this.options.isManagedWorkspace) return false;
+    return this.options.isManagedWorkspace(workspaceId);
+  }
+
+  private async loadEffective(provider: ConnectionProviderId, workspaceId?: string): Promise<ConnectionRow | undefined> {
+    const ws = this.resolveWorkspace(workspaceId);
+    const own = await this.load(provider, ws);
+    if (own) return own;
+    if (await this.shouldUseManagedFallback(ws)) {
+      return this.load(provider, this.options.managedWorkspaceId);
+    }
+    return undefined;
+  }
+
   async list(userId: string, workspaceId?: string): Promise<ConnectionView[]> {
     const ws = this.resolveWorkspace(workspaceId);
     const result = await pool.query<ConnectionRow>('SELECT * FROM platform_connections WHERE workspace_id = $1', [ws]);
+    const ownRows = result.rows;
+    let managedRows: ConnectionRow[] = [];
+    const missingAny = CONNECTION_PROVIDERS.some((p) => !ownRows.some((r) => r.provider === p));
+    if (missingAny && (await this.shouldUseManagedFallback(ws))) {
+      const mRes = await pool.query<ConnectionRow>(
+        'SELECT * FROM platform_connections WHERE workspace_id = $1',
+        [this.options.managedWorkspaceId]
+      );
+      managedRows = mRes.rows;
+    }
     return CONNECTION_PROVIDERS.map((provider) =>
       this.view(
         provider,
-        result.rows.find((r) => r.provider === provider),
+        ownRows.find((r) => r.provider === provider) ?? managedRows.find((r) => r.provider === provider),
         userId
       )
     );
@@ -454,7 +485,7 @@ export class ConnectionsService {
       throw new ConnectionError('workspace_mismatch', 'unknown workspace', 403);
     }
     const adapter = this.adapter(input.provider);
-    const row = await this.load(input.provider, input.workspaceId);
+    const row = await this.loadEffective(input.provider, input.workspaceId);
     if (!row) throw new ConnectionError('not_connected', `${PROVIDER_DISPLAY_NAMES[input.provider]} is not connected for this workspace`, 409);
     if (row.status === 'needs_reconnect') throw new ConnectionError('needs_reconnect', 'The provider connection must be reconnected', 409);
     if (row.status !== 'connected' || !row.provider_account_id) {

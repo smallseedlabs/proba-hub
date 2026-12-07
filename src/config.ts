@@ -308,6 +308,7 @@ export const config = {
   connections: {
     keyFile: (process.env.HUB_CONNECTIONS_KEY_FILE || '').trim(),
     adsServicePublicKeyFile: (process.env.HUB_ADS_SERVICE_PUBLIC_KEY_FILE || '').trim(),
+    managedWorkspaceId: (process.env.HUB_MANAGED_PLATFORM_WORKSPACE_ID || '').trim() || undefined,
     stateTtlSeconds: Math.min(1800, Math.max(60, envInt('HUB_CONNECTIONS_STATE_TTL_SECONDS', 600))),
     reddit: {
       clientIdFile: (process.env.HUB_REDDIT_CLIENT_ID_FILE || '').trim(),

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { createTokenCipher, connectionAad } from './crypto.js';
 import { MetaConnectionAdapter } from './meta.js';
+import { RedditConnectionAdapter } from './reddit.js';
 
 describe('ConnectionsService Phase 3 commercial readiness', () => {
   const prevMultiTenant = process.env.HUB_MULTI_TENANT;
@@ -221,5 +222,76 @@ describe('ConnectionsService Phase 3 commercial readiness', () => {
 
     const started = await service.start(userB, 'meta', workspaceIdForUser(userB));
     expect(started.authorizeUrl).toContain('facebook.com');
+  });
+
+  it('falls back to managedWorkspaceId for instant_managed workspaces in list and issueAccessToken', async () => {
+    const cipher = makeCipher();
+    const platformWs = 'ws_platform';
+    const managedWs = 'ws_managed_user';
+    const byoWs = 'ws_byo_user';
+    const connId = '00000000-0000-0000-0000-000000000099';
+    const { connectionAad } = await import('./crypto.js');
+    const enc = cipher.encrypt('plat-refresh', connectionAad(platformWs, 'reddit', connId));
+    const rows = [
+      {
+        id: connId,
+        workspace_id: platformWs,
+        provider: 'reddit' as const,
+        status: 'connected' as const,
+        connected_by: '00000000-0000-0000-0000-000000000001',
+        provider_account_id: 'a2_juuvnnakagys',
+        provider_account_name: 'SmallSeed Reddit',
+        available_accounts: [{ id: 'a2_juuvnnakagys', name: 'SmallSeed Reddit' }],
+        scopes: ['adsread', 'adsedit'],
+        refresh_token_enc: enc,
+        key_id: cipher.keyId,
+        last_error_code: null,
+        connected_at: new Date('2026-12-01T00:00:00Z'),
+      },
+    ];
+
+    vi.doMock('../db/client.js', () => ({
+      pool: {
+        query: vi.fn(async (sql: string, params: unknown[] = []) => {
+          if (sql.includes('SELECT * FROM platform_connections WHERE workspace_id = $1 AND provider = $2')) {
+            const match = rows.find((r) => r.workspace_id === params[0] && r.provider === params[1]);
+            return { rows: match ? [match] : [], rowCount: match ? 1 : 0 };
+          }
+          if (sql.includes('SELECT * FROM platform_connections WHERE workspace_id = $1')) {
+            const matched = rows.filter((r) => r.workspace_id === params[0]);
+            return { rows: matched, rowCount: matched.length };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+      },
+      transaction: vi.fn(),
+    }));
+
+    const { ConnectionsService } = await import('./service.js');
+    const adapter = new RedditConnectionAdapter({ clientId: 'r-app', clientSecret: 'r-sec' });
+    adapter.refresh = vi.fn().mockResolvedValue({ accessToken: 'plat-access', refreshToken: undefined, expiresInSeconds: 3600, scopes: ['adsread', 'adsedit'] });
+
+    const service = new ConnectionsService({
+      workspaceId: 'seedbed',
+      multiTenant: true,
+      managedWorkspaceId: platformWs,
+      isManagedWorkspace: async (ws) => ws === managedWs,
+      providers: { reddit: adapter },
+      redirectUris: { reddit: 'http://localhost:3300/cb' },
+      cipher,
+      audit: makeAudit(),
+    });
+
+    const list = await service.list('00000000-0000-0000-0000-000000000002', managedWs);
+    const redditView = list.find((c) => c.provider === 'reddit');
+    expect(redditView).toMatchObject({ status: 'connected', accountId: 'a2_juuvnnakagys', connectedByMe: false });
+    expect(redditView?.accounts).toBeUndefined();
+
+    const issued = await service.issueAccessToken({ workspaceId: managedWs, provider: 'reddit', purpose: 'mutate' });
+    expect(issued).toMatchObject({ connectionId: connId, accountId: 'a2_juuvnnakagys', accessToken: 'plat-access' });
+
+    await expect(
+      service.issueAccessToken({ workspaceId: byoWs, provider: 'reddit', purpose: 'mutate' })
+    ).rejects.toMatchObject({ code: 'not_connected' });
   });
 });
