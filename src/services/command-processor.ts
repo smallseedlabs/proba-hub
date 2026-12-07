@@ -2102,9 +2102,10 @@ export class CommandProcessor {
         budgetInfo.remainingGoalTotal !== null
           ? ` Remaining goalTotal envelope: ${currency} ${budgetInfo.remainingGoalTotal}.`
           : '';
+      const errClause = cleanErr ? ` Reason: ${cleanErr}.` : '';
       const text =
-        `Execution feedback (handle_execution_feedback): ads.create_campaign on ${input.platform} failed with provider_refused.` +
-        `${minClause}${remClause} Retry compressed within the platform minimum or reallocate unspent budget to Meta.`;
+        `Execution feedback (handle_execution_feedback): ads.create_campaign on ${input.platform} failed with provider_refused.${errClause}` +
+        `${minClause}${remClause} Fix the rejected parameter and retry within the platform minimum, or reallocate unspent budget to Meta.`;
       try {
         await this.processCommand(input.userId, {
           kind: 'command',
@@ -2119,6 +2120,7 @@ export class CommandProcessor {
               goalId: input.goalId,
               platform: input.platform,
               errorCode: 'provider_refused',
+              errorMessage: cleanErr,
               minRequired: extracted?.minDailyBudget ?? null,
               remainingGoalTotal: budgetInfo.remainingGoalTotal,
               currency,

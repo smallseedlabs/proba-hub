@@ -271,7 +271,12 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
                 threadId: decision.threadId,
                 goalId: decision.goalId,
                 grantId: typeof details.grantId === 'string' ? details.grantId : undefined,
-                platform: typeof details.platform === 'string' ? details.platform : 'unknown',
+                platform:
+                  typeof details.platform === 'string'
+                    ? details.platform
+                    : typeof (event as { platform?: unknown }).platform === 'string'
+                      ? (event as { platform: string }).platform
+                      : 'unknown',
                 errorMessage: event.errorMessage ?? String(details.reason ?? 'provider_refused'),
                 errorDetails: details,
                 currency: typeof details.currency === 'string' ? details.currency : undefined,
